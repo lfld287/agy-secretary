@@ -72,13 +72,12 @@ _SECRETARYCTL_VALUE_OPTS = frozenset(
 )
 
 _TIER_B_PATTERNS = (
-    re.compile(r"\borca\s+terminal\s+send\b"),
     re.compile(r"(?:^|[;&|\s])(?:python3?|node)\s+-[ce]\b"),
     re.compile(r"(?:^|[;&|\s])(?:ba)?sh\s+-c\b"),
     re.compile(r"(?:^|[;&|\s])eval(?:\s|$)"),
     re.compile(r"(?:^|[;&|\s])(?:sed|perl)\s+(?:[^\n]*\s)?-i(?:\S*)?(?:\s|$)"),
     re.compile(
-        r"(?:^|[;&|\s])git\b(?:\s+-[A-Za-z]\s+\S+|\s+--[a-z-]+(?:=\S+)?)*"
+        r"(?:^|[;&|\s(`])git\b(?:\s+-[A-Za-z]\s+\S+|\s+--[a-z-]+(?:=\S+)?)*"
         r"\s+(?:commit|push|checkout|reset|rebase|merge|apply|add|rm)\b"
     ),
     re.compile(r"(?:^|[;&|\s])(?:npm|pnpm|yarn|cargo|make)\s+"),
@@ -365,7 +364,7 @@ def _is_readonly_gh(tokens: list[str]) -> bool:
     )
 
 
-def _is_readonly_orca(tokens: list[str]) -> bool:
+def _is_allowed_orca(tokens: list[str]) -> bool:
     if len(tokens) < 2 or tokens[0] != "orca":
         return False
     sub = tokens[1]
@@ -380,6 +379,7 @@ def _is_readonly_orca(tokens: list[str]) -> bool:
             ("agent", "list"),
             ("terminal", "list"),
             ("terminal", "read"),
+            ("terminal", "send"),
             ("orchestration", "status"),
             ("orchestration", "worker-read"),
             ("skills", "get"),
@@ -453,6 +453,9 @@ def _check_run_command(cmd: str, cwd: str, session: dict[str, Any]) -> dict[str,
         if exit_gate is not None:
             return exit_gate
 
+    if tokens and _is_allowed_orca(tokens):
+        return {"decision": "allow"}
+
     for pat in _TIER_B_PATTERNS:
         if pat.search(cmd):
             return {
@@ -462,7 +465,6 @@ def _check_run_command(cmd: str, cwd: str, session: dict[str, Any]) -> dict[str,
 
     if tokens and (
         _is_readonly_gh(tokens)
-        or _is_readonly_orca(tokens)
         or _is_workbench_readonly_view(tokens, cwd, wb_root)
     ):
         return {"decision": "allow"}

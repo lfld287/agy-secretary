@@ -150,6 +150,11 @@ def _is_busy_dispatch_error(out: str, err: str) -> bool:
     )
 
 
+def _is_no_sender_terminal_error(out: str, err: str) -> bool:
+    combined = f"{out}\n{err}".lower()
+    return "no_active_sender_terminal" in combined
+
+
 def build_swarm_launch_opener(brief: str) -> str:
     """Build explicit /swarm coordinator activation opener for antigravity launch."""
     native_swarm_skill_path = os.path.expanduser(
@@ -552,7 +557,50 @@ def dispatch_employee(
             "warnings": warnings,
         }
 
-    err_msg = (err or out or f"exit {rc}").strip()[:300]
+    final_route: dict[str, Any] = {"mode": route_mode, "target": route_target}
+    final_cmd = cmd
+    final_rc, final_out, final_err = rc, out, err
+
+    if route_mode == "orchestration_send" and _is_no_sender_terminal_error(out, err):
+        fallback_cmd = [
+            "orca", "terminal", "send",
+            "--terminal", route_target,
+            "--text", prompt,
+            "--enter",
+            "--wait-submit", "10",
+            "--json",
+        ]
+        fb_rc, fb_out, fb_err = _call_runner(runner_fn, fallback_cmd, input_text=None, timeout=30)
+        final_route = {
+            "mode": "terminal_send",
+            "target": route_target,
+            "fallbackFrom": "orchestration_send",
+        }
+        final_cmd = fallback_cmd
+        if fb_rc == 0:
+            warnings.append("orchestration_send_fallback_to_terminal_send: no_active_sender_terminal")
+            updated = upsert_employee(
+                abs_root,
+                emp_id=emp_id_preview,
+                status="dispatched",
+                last_progress=f"dispatched via terminal_send ({route_target})",
+                last_checked_at=utc_now_iso(),
+            )
+            render_views(abs_root)
+            return {
+                "ok": True,
+                "status": "dispatched",
+                "dryRun": False,
+                "exitCode": EXIT_OK,
+                "employee": updated,
+                "route": final_route,
+                "cmd": fallback_cmd,
+                "response": _parse_json_output(fb_out),
+                "warnings": warnings,
+            }
+        final_rc, final_out, final_err = fb_rc, fb_out, fb_err
+
+    err_msg = (final_err or final_out or f"exit {final_rc}").strip()[:300]
     updated = upsert_employee(
         abs_root,
         emp_id=emp_id_preview,
@@ -569,8 +617,8 @@ def dispatch_employee(
         "reason": "dispatch_failed",
         "error": err_msg,
         "employee": updated,
-        "route": {"mode": route_mode, "target": route_target},
-        "cmd": cmd,
+        "route": final_route,
+        "cmd": final_cmd,
         "warnings": warnings,
     }
 

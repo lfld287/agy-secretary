@@ -48,7 +48,7 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py <group> <subcommand> --workbench .
 
 ## 2. 红线与工作台边界
 
-- **严禁越界操作业务代码**：秘书不得直接读/改/构建/测试/提交外部业务仓库代码；严禁 `git commit/push/checkout/reset/rebase/merge/add/rm`、构建测试命令（`npm`/`pytest`/`cargo`/`go test` 等）、`orca terminal send` 以及在本地会话用 `swarm add` 跨目录操作外部 worktree。
+- **严禁越界操作业务代码**：秘书不得直接读/改/构建/测试/提交外部业务仓库代码；严禁 `git commit/push/checkout/reset/rebase/merge/add/rm`、构建测试命令（`npm`/`pytest`/`cargo`/`go test` 等）以及在本地会话用 `swarm add` 跨目录操作外部 worktree。
 - **自由写作区限制**：秘书仅可在当前工作台的 `inbox/`、`notes/`、`recipes/` 目录自由读写 Markdown 笔记或剧本，其中 `inbox/` 也允许自由写入临时同步 JSON 文件（如 `inbox/linear.json`）。
 - **状态与视图保护**：严禁直接编辑 `.secretary/*`（含 `ledger.json`、`workbench.json`、`radar_cache.json`、`pr_comments.json`）或渲染视图 `DASHBOARD.md`、`TASKS.md`、`EMPLOYEES.md`；所有变更统一经 `secretaryctl.py` 写入账本，由 `tidy` 自动渲染。
 
@@ -75,6 +75,7 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py <group> <subcommand> --workbench .
      ```
      注：`--new-worktree` 时 `--repo` 支持 Orca repo selector（如 `id:...`、`name:...`、`path:...`）或 `owner/repo`（自动映射为 `--project github:<owner/repo>`）；若省略 `--name`，将从 `--branch` 或 `--title` 自动生成安全 slug。
   2. 经用户确认后，追加 `--execute` 正式派发。
+  3. 续派空闲终端优先走 `secretaryctl.py employee dispatch`（无 Orca 发件句柄时会自动降级到 `orca terminal send --enter`），必要时也允许直接调用 `orca terminal send` 向目标终端投递指令。
 - **进度同步与屏幕读取**：
   ```bash
   python3 <PLUGIN_ROOT>/scripts/secretaryctl.py employee list --workbench . [--status ...]

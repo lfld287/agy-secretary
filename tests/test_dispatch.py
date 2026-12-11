@@ -425,6 +425,147 @@ class TestDispatchAndReport(unittest.TestCase):
         self.assertEqual(len(emps), 1)
         self.assertEqual(emps[0]["status"], "needs_human")
 
+    def _dispatch_via_orchestration_send(self, runner) -> dict[str, object]:
+        wt_with_term = {
+            "id": "wt-orch",
+            "name": "orch-wt",
+            "path": "/tmp/wt-orch",
+            "branchShort": "feat/orch",
+            "repoId": "owner/repo",
+            "isMainWorktree": False,
+            "isArchived": False,
+            "agents": [
+                {
+                    "address": "term_1",
+                    "hasLivePty": True,
+                    "isSwarmPrompt": True,
+                    "state": "waiting",
+                    "agentType": "antigravity",
+                    "updatedAt": "2026-01-02T00:00:00Z",
+                }
+            ],
+        }
+        orca_state = {"ok": True, "worktrees": [wt_with_term], "warnings": []}
+        with mock.patch.object(
+            ed,
+            "resolve_worktree_agent_state",
+            return_value={
+                "agentStatus": "waiting",
+                "addressableTerminals": [
+                    {
+                        "address": "term_1",
+                        "hasLivePty": True,
+                        "isSwarmPrompt": True,
+                        "state": "waiting",
+                        "agentType": "antigravity",
+                    }
+                ],
+            },
+        ):
+            return ed.dispatch_employee(
+                self.root,
+                title="Orch Task",
+                task_brief="Continue swarm task",
+                agent="antigravity",
+                worktree="id:wt-orch",
+                execute=True,
+                runner=runner,
+                orca_collector=lambda: orca_state,
+                agy_collector=lambda: self.agy_state,
+            )
+
+    def test_orchestration_send_no_sender_terminal_falls_back_to_terminal_send_success(self) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+
+        def fallback_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
+            calls.append((cmd, input_text))
+            if len(calls) == 1:
+                return 3, "", "error: no_active_sender_terminal"
+            return 0, json.dumps({"ok": True, "sent": True}), ""
+
+        res = self._dispatch_via_orchestration_send(fallback_runner)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "dispatched")
+        self.assertEqual(res["exitCode"], ed.EXIT_OK)
+        self.assertEqual(
+            res["route"],
+            {"mode": "terminal_send", "target": "term_1", "fallbackFrom": "orchestration_send"},
+        )
+        self.assertEqual(len(calls), 2)
+        fb_cmd, fb_input = calls[1]
+        self.assertIsNone(fb_input)
+        self.assertEqual(fb_cmd[:4], ["orca", "terminal", "send", "--terminal"])
+        self.assertEqual(fb_cmd[4], "term_1")
+        self.assertEqual(fb_cmd[5], "--text")
+        self.assertIn("--enter", fb_cmd)
+        self.assertEqual(fb_cmd[fb_cmd.index("--wait-submit") + 1], "10")
+        self.assertEqual(fb_cmd[-1], "--json")
+        self.assertEqual(res["cmd"], fb_cmd)
+        self.assertEqual(res["response"], {"ok": True, "sent": True})
+        self.assertTrue(any("no_active_sender_terminal" in w for w in res["warnings"]))
+
+        emps = wb.list_employees(self.root)
+        self.assertEqual(len(emps), 1)
+        self.assertEqual(emps[0]["status"], "dispatched")
+        self.assertEqual(emps[0]["lastProgress"], "dispatched via terminal_send (term_1)")
+
+    def test_orchestration_send_no_sender_terminal_fallback_failure_marks_needs_human(self) -> None:
+        calls: list[list[str]] = []
+
+        def failing_fallback_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
+            calls.append(cmd)
+            if len(calls) == 1:
+                return 3, "", "error: no_active_sender_terminal"
+            return 1, "", "terminal_send_failed: pty closed"
+
+        res = self._dispatch_via_orchestration_send(failing_fallback_runner)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "needs_human")
+        self.assertEqual(res["exitCode"], ed.EXIT_NEEDS_HUMAN)
+        self.assertEqual(res["reason"], "dispatch_failed")
+        self.assertIn("terminal_send_failed: pty closed", res["error"])
+        self.assertEqual(
+            res["route"],
+            {"mode": "terminal_send", "target": "term_1", "fallbackFrom": "orchestration_send"},
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res["cmd"], calls[1])
+
+        emps = wb.list_employees(self.root)
+        self.assertEqual(len(emps), 1)
+        self.assertEqual(emps[0]["status"], "needs_human")
+        self.assertIn("terminal_send_failed: pty closed", emps[0]["lastProgress"])
+
+    def test_orchestration_send_delivery_held_does_not_fallback_and_calls_runner_once(self) -> None:
+        calls: list[list[str]] = []
+
+        def held_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
+            calls.append(cmd)
+            return 1, "", "error: recipient_delivery_held"
+
+        res = self._dispatch_via_orchestration_send(held_runner)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "skip_busy")
+        self.assertEqual(res["exitCode"], ed.EXIT_SKIP_BUSY)
+        self.assertEqual(res["reason"], "delivery_held")
+        self.assertEqual(len(calls), 1)
+
+    def test_orchestration_send_other_error_does_not_fallback_and_marks_needs_human(self) -> None:
+        calls: list[list[str]] = []
+
+        def other_err_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
+            calls.append(cmd)
+            return 1, "", "error: terminal_not_found"
+
+        res = self._dispatch_via_orchestration_send(other_err_runner)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "needs_human")
+        self.assertEqual(res["exitCode"], ed.EXIT_NEEDS_HUMAN)
+        self.assertEqual(res["reason"], "dispatch_failed")
+        self.assertIn("terminal_not_found", res["error"])
+        self.assertEqual(res["route"], {"mode": "orchestration_send", "target": "term_1"})
+        self.assertEqual(len(calls), 1)
+
     def test_report_employee_status_callbacks(self) -> None:
         emp = wb.upsert_employee(self.root, title="Task A", agent="antigravity", status="dispatched")
         blocked = ed.report_employee_status(self.root, emp["id"], "blocked", summary="waiting on API key")

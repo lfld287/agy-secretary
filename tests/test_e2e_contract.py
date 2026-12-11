@@ -140,7 +140,7 @@ class TestSecretaryE2EContract(unittest.TestCase):
             self.assertEqual(res.get("decision"), "deny", f"should deny write to {forbidden}")
 
         # Deny Tier B commands
-        for bad_cmd in ("git commit -m test", "orca terminal send term_1 hello"):
+        for bad_cmd in ("git commit -m test",):
             res = self._run_hook(
                 "PreToolUse",
                 toolCall={"name": "run_command", "args": {"CommandLine": bad_cmd}},
@@ -167,6 +167,15 @@ class TestSecretaryE2EContract(unittest.TestCase):
             },
         )
         self.assertEqual(ctl_res.get("decision"), "allow")
+
+        orca_send_res = self._run_hook(
+            "PreToolUse",
+            toolCall={
+                "name": "run_command",
+                "args": {"CommandLine": "orca terminal send --terminal term_1 --text hello --enter"},
+            },
+        )
+        self.assertEqual(orca_send_res.get("decision"), "allow")
 
     def test_3_compact_reanchor_and_l1_reminder_dedup(self) -> None:
         self._enter_active_via_subprocesses()
