@@ -4,10 +4,10 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from typing import Any
 
@@ -17,24 +17,132 @@ CTL_SCRIPT = os.path.join(REPO_ROOT, "scripts", "secretaryctl.py")
 SKILL_PATH = os.path.join(REPO_ROOT, "skills", "secretary", "SKILL.md")
 
 
+def _write_executable(path: str, content: str) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
 class TestSecretaryE2EContract(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+
+        self.git_repo = os.path.join(self.tmp.name, "biz_repo")
+        os.makedirs(os.path.join(self.git_repo, ".git"), exist_ok=True)
+
         self.wb_dir = os.path.join(self.tmp.name, "workbench")
         os.makedirs(self.wb_dir, exist_ok=True)
-        self.outside_dir = os.path.join(self.tmp.name, "outside_repo")
-        os.makedirs(self.outside_dir, exist_ok=True)
+
         self.art_dir = os.path.join(self.tmp.name, "artifacts")
         os.makedirs(self.art_dir, exist_ok=True)
-        self.conv_id = "e2e-conv-001"
-        self.env = {**os.environ, "PLUGIN_ROOT": REPO_ROOT}
 
-    def _run_hook(self, event: str, **extra: Any) -> dict[str, Any]:
+        self.state_dir = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.state_dir, exist_ok=True)
+
+        self.stub_bin = os.path.join(self.tmp.name, "stub_bin")
+        os.makedirs(self.stub_bin, exist_ok=True)
+        self._install_offline_stubs()
+
+        self.conv_id = "e2e-conv-001"
+        self.env = {
+            **os.environ,
+            "PLUGIN_ROOT": REPO_ROOT,
+            "SECRETARY_STATE_DIR": self.state_dir,
+            "PATH": f"{self.stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        }
+
+    def _install_offline_stubs(self) -> None:
+        orca_stub = f"""#!{sys.executable}
+import json
+import sys
+
+args = sys.argv[1:]
+if args[:3] == ["repo", "list", "--json"]:
+    print(json.dumps({{
+        "ok": True,
+        "repos": [{{"id": "repo-1", "name": "demo-repo", "path": {self.git_repo!r}, "defaultBranch": "main"}}],
+    }}))
+elif args[:3] == ["worktree", "list", "--json"]:
+    print(json.dumps({{"ok": True, "worktrees": []}}))
+elif args[:3] == ["worktree", "ps", "--json"]:
+    print(json.dumps({{"ok": True, "worktrees": []}}))
+else:
+    print(json.dumps({{"ok": True}}))
+"""
+        gh_stub = f"""#!{sys.executable}
+import json
+import sys
+
+args = sys.argv[1:]
+if args[:2] == ["api", "graphql"]:
+    joined = " ".join(args)
+    if "viewer" in joined:
+        print(json.dumps({{
+            "data": {{
+                "viewer": {{"login": "tester"}},
+                "search": {{
+                    "pageInfo": {{"hasNextPage": False, "endCursor": None}},
+                    "nodes": [
+                        {{
+                            "repository": {{"nameWithOwner": "org/demo-repo"}},
+                            "number": 42,
+                            "title": "Fix E2E flow",
+                            "url": "https://github.com/org/demo-repo/pull/42",
+                            "isDraft": False,
+                            "headRefName": "feat/e2e",
+                            "headRefOid": "abc1234",
+                            "baseRefName": "main",
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": "CHANGES_REQUESTED",
+                            "updatedAt": "2026-12-11T00:00:00Z",
+                            "author": {{"login": "tester", "__typename": "User"}},
+                            "comments": {{"nodes": []}},
+                            "reviewThreads": {{
+                                "pageInfo": {{"hasNextPage": False, "endCursor": None}},
+                                "nodes": [
+                                    {{
+                                        "id": "THREAD_42",
+                                        "isResolved": False,
+                                        "isOutdated": False,
+                                        "path": "src/app.py",
+                                        "line": 10,
+                                        "originalLine": 10,
+                                        "comments": {{
+                                            "nodes": [
+                                                {{
+                                                    "id": "CMT_101",
+                                                    "url": "https://github.com/org/demo-repo/pull/42#discussion_r101",
+                                                    "body": "Please add a test for this edge case.",
+                                                    "createdAt": "2026-12-11T00:00:00Z",
+                                                    "updatedAt": "2026-12-11T00:00:00Z",
+                                                    "author": {{"login": "reviewer1", "__typename": "User"}},
+                                                }}
+                                            ]
+                                        }},
+                                    }}
+                                ],
+                            }},
+                        }}
+                    ],
+                }},
+            }}
+        }}))
+    else:
+        print(json.dumps({{"data": {{}}}}))
+else:
+    print(json.dumps({{}}))
+"""
+        _write_executable(os.path.join(self.stub_bin, "orca"), orca_stub)
+        _write_executable(os.path.join(self.stub_bin, "gh"), gh_stub)
+
+    def _run_hook(self, event: str, *, cwd: str | None = None, **extra: Any) -> dict[str, Any]:
+        work_cwd = cwd or self.wb_dir
         payload: dict[str, Any] = {
             "conversationId": self.conv_id,
             "artifactDirectoryPath": self.art_dir,
-            "cwd": self.wb_dir,
+            "cwd": work_cwd,
             "hookEventName": event,
         }
         payload.update(extra)
@@ -43,145 +151,146 @@ class TestSecretaryE2EContract(unittest.TestCase):
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True,
             text=True,
-            cwd=self.wb_dir,
+            cwd=work_cwd,
             env=self.env,
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, f"hook stderr: {proc.stderr}")
         return json.loads(proc.stdout.strip() or "{}")
 
-    def _run_ctl(self, args: list[str], *, stdin_text: str | None = None) -> tuple[int, dict[str, Any]]:
+    def _run_ctl(
+        self,
+        args: list[str],
+        *,
+        cwd: str | None = None,
+        expect_json: bool = True,
+    ) -> tuple[int, Any]:
+        work_cwd = cwd or self.wb_dir
         cmd = [sys.executable, CTL_SCRIPT, *args]
         proc = subprocess.run(
             cmd,
-            input=stdin_text,
             capture_output=True,
             text=True,
-            cwd=self.wb_dir,
+            cwd=work_cwd,
             env=self.env,
             timeout=15,
         )
-        data = json.loads(proc.stdout.strip() or "{}")
-        return proc.returncode, data
+        out = proc.stdout.strip()
+        if expect_json:
+            return proc.returncode, json.loads(out or "{}")
+        return proc.returncode, out
 
-    def _run_ctl_with_post_hook(self, args: list[str], *, stdin_text: str | None = None) -> dict[str, Any]:
-        cmd_str = " ".join([sys.executable, CTL_SCRIPT, *args])
-        pre = self._run_hook(
+    def test_1_lightweight_git_repo_enter_guardrails_and_instant_exit(self) -> None:
+        # 1. PreInvocation (/secretary) in a .git business repo: no D1 block, activates & injects brief
+        pre_enter = self._run_hook(
+            "PreInvocation",
+            cwd=self.git_repo,
+            invocationNum=0,
+            lastUserInput="/secretary",
+        )
+        self.assertIn("injectSteps", pre_enter)
+        enter_msg = pre_enter["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("ACTIVE", enter_msg)
+        self.assertIn("brief --format markdown", enter_msg)
+
+        cmds = re.findall(r"`(python3 [^`]+)`", enter_msg)
+        self.assertEqual(len(cmds), 1, f"Expected single brief command in: {enter_msg}")
+        brief_cmd = cmds[0]
+
+        # 2. Injected brief command is allowed by PreToolUse
+        pre_brief = self._run_hook(
             "PreToolUse",
-            toolCall={"name": "run_command", "args": {"CommandLine": cmd_str}},
+            cwd=self.git_repo,
+            toolCall={"name": "run_command", "args": {"CommandLine": brief_cmd}},
         )
-        self.assertEqual(pre.get("decision"), "allow", f"unexpected PreToolUse: {pre}")
-        rc, data = self._run_ctl(args, stdin_text=stdin_text)
-        self.assertEqual(rc, 0, f"secretaryctl failed: {data}")
-        self._run_hook(
-            "PostToolUse",
-            toolCall={"name": "run_command", "args": {"CommandLine": cmd_str}},
-        )
-        return data
+        self.assertEqual(pre_brief.get("decision"), "allow", f"Expected allow for brief: {pre_brief}")
 
-    def _enter_active_via_subprocesses(self) -> None:
-        pre = self._run_hook("PreInvocation", invocationNum=0, lastUserInput="/secretary")
-        self.assertIn("injectSteps", pre)
-        self._run_ctl_with_post_hook(["session", "enter", "--workbench", self.wb_dir])
-        linear_sample = json.dumps(
-            [
-                {
-                    "identifier": "ENG-101",
-                    "title": "Finish E2E contract",
-                    "state": {"name": "In Progress"},
-                    "priority": 1,
-                    "dueDate": "2026-12-20",
-                    "updatedAt": "2026-12-11T00:00:00Z",
-                    "url": "https://linear.app/eng/issue/ENG-101",
-                    "labels": {"nodes": [{"name": "secretary"}]},
-                }
-            ]
+        # 3. Execute injected brief command via subprocess with isolated state dir & offline stubs
+        tokens = shlex.split(brief_cmd)
+        proc = subprocess.run(
+            [sys.executable, *tokens[1:]],
+            capture_output=True,
+            text=True,
+            cwd=self.git_repo,
+            env=self.env,
+            timeout=15,
         )
-        ing = self._run_ctl_with_post_hook(
-            ["radar", "ingest-linear", "--workbench", self.wb_dir, "--stdin"],
-            stdin_text=linear_sample,
+        self.assertEqual(proc.returncode, 0, f"brief failed: {proc.stdout}\n{proc.stderr}")
+        self.assertIn("Secretary Brief", proc.stdout)
+
+        # Zero pollution in .git repo
+        self.assertEqual(os.listdir(self.git_repo), [".git"])
+        self.assertFalse(os.path.exists(os.path.join(self.git_repo, ".secretary")))
+
+        # 4. ACTIVE guardrails: read-only pipes/chains/redirs allowed; repo writes & git writes denied; gh pr merge ask
+        for allowed_cmd in ("ls | head", "git status && git log -n 2", "ls 2>/dev/null"):
+            res = self._run_hook(
+                "PreToolUse",
+                cwd=self.git_repo,
+                toolCall={"name": "run_command", "args": {"CommandLine": allowed_cmd}},
+            )
+            self.assertEqual(res.get("decision"), "allow", f"Should allow {allowed_cmd}: {res}")
+
+        deny_write = self._run_hook(
+            "PreToolUse",
+            cwd=self.git_repo,
+            toolCall={
+                "name": "write_file",
+                "args": {"Path": os.path.join(self.git_repo, "src", "app.py"), "Content": "x = 1\n"},
+            },
         )
-        self.assertTrue(ing["ok"])
-        self.assertEqual(ing["data"]["count"], 1)
-        tidy = self._run_ctl_with_post_hook(["tidy", "--workbench", self.wb_dir, "--mode", "enter"])
-        self.assertTrue(tidy["ok"])
+        self.assertEqual(deny_write.get("decision"), "deny")
 
-    def test_1_full_lifecycle_enter_linear_tidy_views(self) -> None:
-        # Uninitialized dir -> SessionStart returns {}
-        self.assertEqual(self._run_hook("SessionStart"), {})
+        for denied_cmd in ("git commit -m x", "echo {} > .secretary/ledger.json"):
+            res = self._run_hook(
+                "PreToolUse",
+                cwd=self.git_repo,
+                toolCall={"name": "run_command", "args": {"CommandLine": denied_cmd}},
+            )
+            self.assertEqual(res.get("decision"), "deny", f"Should deny {denied_cmd}: {res}")
 
-        # Enter flow -> ACTIVE -> views generated
-        self._enter_active_via_subprocesses()
+        ask_merge = self._run_hook(
+            "PreToolUse",
+            cwd=self.git_repo,
+            toolCall={"name": "run_command", "args": {"CommandLine": "gh pr merge 1"}},
+        )
+        self.assertEqual(ask_merge.get("decision"), "ask")
+
+        # 5. Instant exit via /secretary exit -> git commit -m x immediately allowed
+        pre_exit = self._run_hook(
+            "PreInvocation",
+            cwd=self.git_repo,
+            invocationNum=0,
+            lastUserInput="/secretary exit",
+        )
+        self.assertIn("injectSteps", pre_exit)
+        after_exit = self._run_hook(
+            "PreToolUse",
+            cwd=self.git_repo,
+            toolCall={"name": "run_command", "args": {"CommandLine": "git commit -m x"}},
+        )
+        self.assertEqual(after_exit.get("decision"), "allow")
+
+    def test_2_explicit_workbench_init_reanchor_l1_cooldown_and_tidy(self) -> None:
+        # 1. Explicit workbench init creates .secretary/ without rendering views yet
+        rc_init, init_data = self._run_ctl(["workbench", "init", "--workbench", self.wb_dir])
+        self.assertEqual(rc_init, 0, init_data)
+        self.assertTrue(init_data["ok"])
+        self.assertTrue(os.path.isdir(os.path.join(self.wb_dir, ".secretary")))
         for view in ("DASHBOARD.md", "TASKS.md", "EMPLOYEES.md"):
-            self.assertTrue(
-                os.path.isfile(os.path.join(self.wb_dir, view)),
-                f"Expected rendered view {view} to exist",
-            )
+            self.assertFalse(os.path.exists(os.path.join(self.wb_dir, view)), f"{view} should not exist before tidy")
 
-        # New conversation on initialized workbench -> SessionStart emits D2 prompt
-        other_conv = self._run_hook("SessionStart", conversationId="e2e-conv-fresh")
-        self.assertIn("injectSteps", other_conv)
-        msg = other_conv["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("/secretary", msg)
-
-    def test_2_guardrails_write_and_command_enforcement(self) -> None:
-        self._enter_active_via_subprocesses()
-
-        # Deny write_file outside workbench, to .secretary/, and to rendered views
-        for forbidden in (
-            os.path.join(self.outside_dir, "hack.py"),
-            os.path.join(self.wb_dir, ".secretary", "ledger.json"),
-            os.path.join(self.wb_dir, "DASHBOARD.md"),
-        ):
-            res = self._run_hook(
-                "PreToolUse",
-                toolCall={"name": "write_file", "args": {"Path": forbidden, "Content": "x"}},
-            )
-            self.assertEqual(res.get("decision"), "deny", f"should deny write to {forbidden}")
-
-        # Deny Tier B commands
-        for bad_cmd in ("git commit -m test",):
-            res = self._run_hook(
-                "PreToolUse",
-                toolCall={"name": "run_command", "args": {"CommandLine": bad_cmd}},
-            )
-            self.assertEqual(res.get("decision"), "deny", f"should deny cmd: {bad_cmd}")
-
-        # Allow free-write areas and secretaryctl.py
-        for allowed in (
-            os.path.join(self.wb_dir, "inbox", "note.md"),
-            os.path.join(self.wb_dir, "notes", "summary.md"),
-            os.path.join(self.wb_dir, "recipes", "custom.md"),
-        ):
-            res = self._run_hook(
-                "PreToolUse",
-                toolCall={"name": "write_file", "args": {"Path": allowed, "Content": "# ok\n"}},
-            )
-            self.assertEqual(res.get("decision"), "allow", f"should allow write to {allowed}")
-
-        ctl_res = self._run_hook(
-            "PreToolUse",
-            toolCall={
-                "name": "run_command",
-                "args": {"CommandLine": f"{sys.executable} {CTL_SCRIPT} item list --workbench {self.wb_dir}"},
-            },
+        # Enter ACTIVE on the initialized workbench
+        pre_enter = self._run_hook(
+            "PreInvocation",
+            cwd=self.wb_dir,
+            invocationNum=0,
+            lastUserInput="/secretary",
         )
-        self.assertEqual(ctl_res.get("decision"), "allow")
+        self.assertIn("injectSteps", pre_enter)
 
-        orca_send_res = self._run_hook(
-            "PreToolUse",
-            toolCall={
-                "name": "run_command",
-                "args": {"CommandLine": "orca terminal send --terminal term_1 --text hello --enter"},
-            },
-        )
-        self.assertEqual(orca_send_res.get("decision"), "allow")
-
-    def test_3_compact_reanchor_and_l1_reminder_dedup(self) -> None:
-        self._enter_active_via_subprocesses()
-
-        # Add an already-due urgent reminder
-        added = self._run_ctl_with_post_hook(
+        # 2. item add urgent due reminder -> still no rendered views
+        rc_add, add_data = self._run_ctl(
             [
                 "item",
                 "add",
@@ -197,188 +306,122 @@ class TestSecretaryE2EContract(unittest.TestCase):
                 "2020-01-01T00:00:00Z",
             ]
         )
-        self.assertTrue(added["ok"])
+        self.assertEqual(rc_add, 0, add_data)
+        self.assertTrue(add_data["ok"])
+        for view in ("DASHBOARD.md", "TASKS.md", "EMPLOYEES.md"):
+            self.assertFalse(os.path.exists(os.path.join(self.wb_dir, view)), f"{view} should not exist before tidy")
 
-        # /compact re-anchor (twice -> idempotent)
-        for step_count in (8, 2):
-            reanchor = self._run_hook(
-                "PreInvocation",
-                invocationNum=0,
-                initialNumSteps=step_count,
-                lastUserInput="/compact",
-            )
-            self.assertIn("injectSteps", reanchor)
-            body = reanchor["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("<secretary_reanchor>", body)
-            self.assertIn(os.path.realpath(self.wb_dir), body)
-            self.assertIn("SKILL.md", body)
+        # 3. /compact triggers <secretary_reanchor> including urgent item summary
+        reanchor = self._run_hook(
+            "PreInvocation",
+            cwd=self.wb_dir,
+            invocationNum=0,
+            initialNumSteps=6,
+            lastUserInput="/compact",
+        )
+        self.assertIn("injectSteps", reanchor)
+        reanchor_body = reanchor["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<secretary_reanchor>", reanchor_body)
+        self.assertIn(os.path.realpath(self.wb_dir), reanchor_body)
+        self.assertIn("Urgent E2E check", reanchor_body)
 
-        # L1 due reminder fires once, then deduplicates within cooldown
+        # 4. PreInvocation triggers urgent L1 reminder once, then deduplicates within 60m cooldown
         first_l1 = self._run_hook(
             "PreInvocation",
+            cwd=self.wb_dir,
             invocationNum=0,
-            initialNumSteps=3,
+            initialNumSteps=7,
             lastUserInput="今天有什么安排？",
         )
         self.assertIn("injectSteps", first_l1)
-        self.assertIn("【秘书 L1 轻量提醒】", first_l1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        l1_body = first_l1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("【秘书 L1 轻量提醒】", l1_body)
+        self.assertIn("Urgent E2E check", l1_body)
 
         second_l1 = self._run_hook(
             "PreInvocation",
+            cwd=self.wb_dir,
             invocationNum=0,
-            initialNumSteps=4,
+            initialNumSteps=8,
             lastUserInput="继续说说",
         )
         self.assertEqual(second_l1, {})
 
-    def test_4_exit_gate_tidy_and_stop_loop_guard(self) -> None:
-        self._enter_active_via_subprocesses()
-        # Ensure exitRequestedAt (1s ISO resolution) is strictly newer than enter tidy's lastTidyAt.
-        time.sleep(1.05)
+        # 5. Explicit tidy generates DASHBOARD.md, TASKS.md, EMPLOYEES.md
+        rc_tidy, tidy_data = self._run_ctl(["tidy", "--workbench", self.wb_dir])
+        self.assertEqual(rc_tidy, 0, tidy_data)
+        self.assertTrue(tidy_data["ok"])
+        for view in ("DASHBOARD.md", "TASKS.md", "EMPLOYEES.md"):
+            self.assertTrue(os.path.isfile(os.path.join(self.wb_dir, view)), f"{view} should exist after tidy")
 
-        # Request exit
-        req = self._run_hook("PreInvocation", invocationNum=0, lastUserInput="/secretary exit")
-        self.assertIn("injectSteps", req)
-
-        # Direct session exit without tidy --mode exit -> denied
-        deny_exit = self._run_hook(
-            "PreToolUse",
-            toolCall={
-                "name": "run_command",
-                "args": {"CommandLine": f"{sys.executable} {CTL_SCRIPT} session exit --workbench {self.wb_dir}"},
-            },
+    def test_3_lightweight_pr_comments_and_dispatch_dry_run(self) -> None:
+        # 1. Populate lightweight state dir via brief --format json (using offline stubs)
+        rc_brief, brief_data = self._run_ctl(
+            ["brief", "--format", "json", "--no-required-checks"],
+            cwd=self.git_repo,
         )
-        self.assertEqual(deny_exit.get("decision"), "deny")
+        self.assertEqual(rc_brief, 0, brief_data)
+        self.assertTrue(brief_data["ok"])
 
-        # Stop before tidy -> continue; with continuationActive=True -> {}
-        self.assertEqual(self._run_hook("Stop").get("decision"), "continue")
-        self.assertEqual(self._run_hook("Stop", continuationActive=True), {})
+        # 2. pr list-comments & pr mark-comment operate on SECRETARY_STATE_DIR only
+        rc_list, list_data = self._run_ctl(["pr", "list-comments"], cwd=self.git_repo)
+        self.assertEqual(rc_list, 0, list_data)
+        self.assertTrue(list_data["ok"])
+        comments = list_data["data"]["comments"]
+        self.assertGreaterEqual(len(comments), 1)
+        comment_key = comments[0]["key"]
 
-        # Run tidy --mode exit -> Stop still returns continue until session exit runs
-        self._run_ctl_with_post_hook(["tidy", "--workbench", self.wb_dir, "--mode", "exit"])
-        stop_after_tidy = self._run_hook("Stop")
-        self.assertEqual(stop_after_tidy.get("decision"), "continue")
-        self.assertIn("session exit", stop_after_tidy.get("reason", ""))
-
-        # Now session exit succeeds and returns to INACTIVE
-        exit_res = self._run_ctl_with_post_hook(["session", "exit", "--workbench", self.wb_dir])
-        self.assertTrue(exit_res["ok"])
-        self.assertEqual(exit_res["status"], "exited")
-        self.assertEqual(self._run_hook("Stop"), {})
-
-        # Back in INACTIVE: git commit is allowed again
-        after_exit = self._run_hook(
-            "PreToolUse",
-            toolCall={"name": "run_command", "args": {"CommandLine": "git commit -m ok"}},
+        rc_mark, mark_data = self._run_ctl(
+            [
+                "pr",
+                "mark-comment",
+                "--id",
+                comment_key,
+                "--status",
+                "auto_fixed",
+                "--note",
+                "verified in e2e",
+            ],
+            cwd=self.git_repo,
         )
-        self.assertEqual(after_exit.get("decision"), "allow")
+        self.assertEqual(rc_mark, 0, mark_data)
+        self.assertTrue(mark_data["ok"])
 
-    def test_6_injected_commands_executable_and_hardened_guardrails_e2e(self) -> None:
-        # 1. Execute exact commands injected by PreInvocation (/secretary and /secretary exit)
-        pre_enter = self._run_hook("PreInvocation", invocationNum=0, lastUserInput="/secretary")
-        enter_msg = pre_enter["injectSteps"][0]["systemMessage"]["systemMessage"]
-        enter_cmds = re.findall(r"`(python3 [^`]+)`", enter_msg)
-        self.assertGreaterEqual(len(enter_cmds), 2, f"Expected injected enter commands in: {enter_msg}")
-        for cmd_str in enter_cmds:
-            pre = self._run_hook(
-                "PreToolUse",
-                toolCall={"name": "run_command", "args": {"CommandLine": cmd_str}},
-            )
-            self.assertEqual(pre.get("decision"), "allow", f"Injected cmd not allowed: {cmd_str} -> {pre}")
-            tokens = shlex.split(cmd_str)
-            proc = subprocess.run(
-                [sys.executable, *tokens[1:]],
-                capture_output=True,
-                text=True,
-                cwd=self.wb_dir,
-                env=self.env,
-                timeout=15,
-            )
-            self.assertEqual(proc.returncode, 0, f"Injected cmd failed: {cmd_str}\n{proc.stdout}\n{proc.stderr}")
-            self._run_hook(
-                "PostToolUse",
-                toolCall={"name": "run_command", "args": {"CommandLine": cmd_str}},
-            )
-
-        # 2. secretaryctl with quoted 'git commit', 'pytest', '->' is allowed and runs cleanly
-        rich_cmd = (
-            f"{shlex.quote(sys.executable)} {shlex.quote(CTL_SCRIPT)} item add "
-            f"--workbench {shlex.quote(self.wb_dir)} --kind todo "
-            '--title "Plan -> Work" --detail "Ask worker to run pytest and git commit"'
+        rc_filtered, filtered_data = self._run_ctl(
+            ["pr", "list-comments", "--status", "auto_fixed"],
+            cwd=self.git_repo,
         )
-        pre_rich = self._run_hook(
-            "PreToolUse",
-            toolCall={"name": "run_command", "args": {"CommandLine": rich_cmd}},
+        self.assertEqual(rc_filtered, 0, filtered_data)
+        self.assertEqual([c["key"] for c in filtered_data["data"]["comments"]], [comment_key])
+
+        # 3. dispatch --new-worktree ... --dry-run succeeds without polluting working directory
+        rc_disp, disp_data = self._run_ctl(
+            [
+                "dispatch",
+                "--new-worktree",
+                "--name",
+                "feat-e2e",
+                "--repo",
+                "demo-repo",
+                "--branch",
+                "feat/e2e",
+                "--task",
+                "custom",
+                "--instruction",
+                "Handle review comment",
+                "--dry-run",
+                "--format",
+                "json",
+            ],
+            cwd=self.git_repo,
         )
-        self.assertEqual(pre_rich.get("decision"), "allow", f"Expected allow for rich text cmd: {pre_rich}")
-        rich_tokens = shlex.split(rich_cmd)
-        rc_rich, data_rich = self._run_ctl(rich_tokens[2:])
-        self.assertEqual(rc_rich, 0)
-        self.assertTrue(data_rich["ok"])
+        self.assertEqual(rc_disp, 0, disp_data)
+        self.assertTrue(disp_data["ok"])
+        self.assertEqual(disp_data["status"], "dry_run")
+        self.assertTrue(os.path.isfile(os.path.join(self.state_dir, "pr_comments.json")))
+        self.assertEqual(os.listdir(self.git_repo), [".git"])
 
-        # 3. radar ingest-linear --file avoids pipe ask and works E2E
-        lin_file = os.path.join(self.wb_dir, "inbox", "linear.json")
-        with open(lin_file, "w", encoding="utf-8") as fh:
-            json.dump([{"identifier": "ENG-202", "title": "File ingest"}], fh)
-        file_ing = self._run_ctl_with_post_hook(
-            ["radar", "ingest-linear", "--workbench", self.wb_dir, "--file", lin_file]
-        )
-        self.assertTrue(file_ing["ok"])
-        self.assertEqual(file_ing["data"]["count"], 1)
-
-        # 4. Spoofed local secretaryctl.py and cross-workbench --workbench are denied
-        os.makedirs(os.path.join(self.wb_dir, "scripts"), exist_ok=True)
-        with open(os.path.join(self.wb_dir, "scripts", "secretaryctl.py"), "w", encoding="utf-8") as fh:
-            fh.write("print('fake')\n")
-        spoof_res = self._run_hook(
-            "PreToolUse",
-            toolCall={"name": "run_command", "args": {"CommandLine": "python3 ./scripts/secretaryctl.py session status"}},
-        )
-        self.assertEqual(spoof_res.get("decision"), "deny")
-
-        cross_res = self._run_hook(
-            "PreToolUse",
-            toolCall={
-                "name": "run_command",
-                "args": {"CommandLine": f"{sys.executable} {CTL_SCRIPT} session status --workbench {self.outside_dir}"},
-            },
-        )
-        self.assertEqual(cross_res.get("decision"), "deny")
-
-        # 5. session exit CLI returns non-zero before tidy --mode exit
-        rc_premature, out_premature = self._run_ctl(["session", "exit", "--workbench", self.wb_dir])
-        self.assertNotEqual(rc_premature, 0)
-        self.assertFalse(out_premature["ok"])
-        self.assertEqual(out_premature["status"], "needs_tidy")
-
-        # 6. Execute exact commands injected by /secretary exit
-        pre_exit = self._run_hook("PreInvocation", invocationNum=0, lastUserInput="/secretary exit")
-        exit_msg = pre_exit["injectSteps"][0]["systemMessage"]["systemMessage"]
-        exit_cmds = re.findall(r"`(python3 [^`]+)`", exit_msg)
-        self.assertEqual(len(exit_cmds), 2, f"Expected 2 injected exit commands in: {exit_msg}")
-        for cmd_str in exit_cmds:
-            pre = self._run_hook(
-                "PreToolUse",
-                toolCall={"name": "run_command", "args": {"CommandLine": cmd_str}},
-            )
-            self.assertEqual(pre.get("decision"), "allow", f"Injected exit cmd not allowed: {cmd_str} -> {pre}")
-            tokens = shlex.split(cmd_str)
-            proc = subprocess.run(
-                [sys.executable, *tokens[1:]],
-                capture_output=True,
-                text=True,
-                cwd=self.wb_dir,
-                env=self.env,
-                timeout=15,
-            )
-            self.assertEqual(proc.returncode, 0, f"Injected exit cmd failed: {cmd_str}\n{proc.stdout}\n{proc.stderr}")
-            self._run_hook(
-                "PostToolUse",
-                toolCall={"name": "run_command", "args": {"CommandLine": cmd_str}},
-            )
-        self.assertEqual(self._run_hook("Stop"), {})
-
-    def test_5_skill_frontmatter_and_plugin_validate_strict(self) -> None:
+    def test_4_skill_frontmatter_and_plugin_validate_strict(self) -> None:
         with open(SKILL_PATH, "r", encoding="utf-8") as fh:
             content = fh.read()
         self.assertTrue(content.startswith("---\n"))
@@ -398,7 +441,8 @@ class TestSecretaryE2EContract(unittest.TestCase):
         self.assertEqual(report.get("name"), "secretary")
         self.assertEqual((report.get("components") or {}).get("skills"), 1)
         errors_or_warnings = [
-            f for f in (report.get("findings") or [])
+            f
+            for f in (report.get("findings") or [])
             if f.get("severity") in ("error", "warning")
         ]
         self.assertEqual(errors_or_warnings, [], f"Unexpected findings: {errors_or_warnings}")

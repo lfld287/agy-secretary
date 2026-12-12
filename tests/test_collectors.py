@@ -16,6 +16,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import github_pr  # noqa: E402
 import orca_runtime  # noqa: E402
+import pr_comments  # noqa: E402
 
 
 class TestOrcaRuntime(unittest.TestCase):
@@ -113,6 +114,7 @@ class TestOrcaRuntime(unittest.TestCase):
                         "state": "idle",
                         "mainAgent": {"state": "idle"},
                         "prompt": "Run swarm task",
+                        "updatedAt": "2026-12-11T06:05:00Z",
                     }
                 ],
                 "liveTerminalCount": 1,
@@ -126,6 +128,7 @@ class TestOrcaRuntime(unittest.TestCase):
             self.assertEqual(resolved["liveAgyPids"], [4321])
             self.assertEqual(len(resolved["addressableTerminals"]), 1)
             self.assertTrue(resolved["addressableTerminals"][0]["isSwarmPrompt"])
+            self.assertEqual(resolved["addressableTerminals"][0]["updatedAt"], "2026-12-11T06:05:00Z")
 
     def test_resolve_unaddressable_live_agy_and_unknown_ps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -212,6 +215,8 @@ class TestGithubPr(unittest.TestCase):
                                         "title": "Demo PR",
                                         "url": "https://github.com/org/repo/pull/12",
                                         "isDraft": False,
+                                        "headRefName": "feat/demo",
+                                        "headRefOid": "deadbeef1234",
                                         "mergeStateStatus": "CLEAN",
                                         "comments": {"nodes": [{"id": "IC_1", "body": "hi"}]},
                                         "reviewThreads": {
@@ -241,8 +246,11 @@ class TestGithubPr(unittest.TestCase):
 
         res = github_pr.collect_github_prs(scope="involves", runner=fake_runner)
         self.assertTrue(res["ok"])
+        self.assertEqual(res["viewerLogin"], "alice")
+        self.assertIn("headRefOid", github_pr._PR_SEARCH_QUERY)
         self.assertEqual(len(res["prs"]), 1)
         pr = res["prs"][0]
+        self.assertEqual(pr["headRefOid"], "deadbeef1234")
         self.assertEqual(len(pr["reviewThreads"]), 2)
         t2 = pr["reviewThreads"][1]
         self.assertEqual(t2["id"], "PRRT_2")
@@ -285,6 +293,154 @@ class TestGithubPr(unittest.TestCase):
 
         res = github_pr.reply_issue_comment("org/repo", 12, "Looks good", runner=fake_runner)
         self.assertTrue(res["ok"])
+
+    def test_collect_github_prs_repo_filter_and_skip_checks(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], timeout: int = 20) -> tuple[int, str, str]:
+            seen_cmds.append(cmd)
+            if cmd[:3] == ["gh", "api", "graphql"]:
+                return 0, json.dumps({
+                    "data": {
+                        "viewer": {"login": "alice"},
+                        "search": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "repository": {"nameWithOwner": "Org/TargetRepo"},
+                                    "number": 10,
+                                    "title": "Match PR",
+                                    "url": "https://github.com/Org/TargetRepo/pull/10",
+                                    "isDraft": False,
+                                    "headRefName": "feat/a",
+                                    "headRefOid": "sha-match",
+                                    "comments": {"nodes": []},
+                                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                                },
+                                {
+                                    "repository": {"nameWithOwner": "org/other-repo"},
+                                    "number": 20,
+                                    "title": "Other PR",
+                                    "url": "https://github.com/org/other-repo/pull/20",
+                                    "isDraft": False,
+                                    "headRefName": "feat/b",
+                                    "headRefOid": "sha-other",
+                                    "comments": {"nodes": []},
+                                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                                },
+                            ],
+                        },
+                    }
+                }), ""
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        res = github_pr.collect_github_prs(
+            scope="author",
+            runner=fake_runner,
+            repo="org/targetrepo",
+            fetch_required_checks=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["viewerLogin"], "alice")
+        self.assertEqual(len(res["prs"]), 1)
+        self.assertEqual(res["prs"][0]["number"], 10)
+        self.assertEqual(res["prs"][0]["headRefOid"], "sha-match")
+        self.assertIsNone(res["prs"][0]["requiredChecks"])
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "checks"] for cmd in seen_cmds))
+
+
+class TestPrComments(unittest.TestCase):
+    def test_normalize_pr_items_with_viewer_login_fallback(self) -> None:
+        pr = {
+            "repository": "org/repo",
+            "number": 7,
+            "url": "https://github.com/org/repo/pull/7",
+            "author": "",
+            "reviewThreads": [
+                {
+                    "id": "PRRT_self",
+                    "isResolved": False,
+                    "path": "a.py",
+                    "line": 10,
+                    "comments": {
+                        "nodes": [
+                            {"id": "PRRC_1", "body": "please fix", "author": {"login": "reviewer"}},
+                            {"id": "PRRC_2", "body": "fixed now", "author": {"login": "Alice"}},
+                        ]
+                    },
+                },
+                {
+                    "id": "PRRT_other",
+                    "isResolved": False,
+                    "path": "b.py",
+                    "line": 20,
+                    "comments": {
+                        "nodes": [
+                            {"id": "PRRC_3", "body": "nit: rename", "author": {"login": "reviewer"}},
+                        ]
+                    },
+                },
+            ],
+            "issueComments": [
+                {
+                    "id": "IC_self",
+                    "body": "Updated the PR with requested changes.",
+                    "author": {"login": "alice"},
+                },
+                {
+                    "id": "IC_rev",
+                    "body": "Please also add unit tests for edge cases.",
+                    "author": {"login": "reviewer"},
+                },
+            ],
+        }
+        items = pr_comments.normalize_pr_items(pr, viewer_login="alice")
+        by_id = {it["id"]: it for it in items}
+        self.assertTrue(by_id["PRRT_self"]["awaitingReviewer"])
+        self.assertFalse(by_id["PRRT_other"]["awaitingReviewer"])
+        self.assertNotIn("IC_self", by_id)
+        self.assertIn("IC_rev", by_id)
+
+    def test_state_dir_direct_read_write_without_secretary_subdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.join(tmp, "custom", "pr_state")
+            pr = {
+                "repository": "org/repo",
+                "number": 5,
+                "url": "https://github.com/org/repo/pull/5",
+                "author": "alice",
+                "reviewThreads": [
+                    {
+                        "id": "PRRT_1",
+                        "isResolved": False,
+                        "path": "x.py",
+                        "line": 3,
+                        "comments": {"nodes": [{"id": "PRRC_1", "body": "fix bug", "author": {"login": "bob"}}]},
+                    }
+                ],
+                "issueComments": [],
+            }
+            summary = pr_comments.sync_pr_comments(state_dir, [pr], now_iso="2026-12-11T10:00:00Z")
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["added"], ["org/repo#5:thread:PRRT_1"])
+            self.assertTrue(os.path.isfile(os.path.join(state_dir, "pr_comments.json")))
+            self.assertTrue(os.path.isfile(os.path.join(state_dir, ".lock")))
+            self.assertFalse(os.path.exists(os.path.join(state_dir, ".secretary")))
+
+            listed = pr_comments.list_pr_comments(state_dir, status="pending")
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["id"], "PRRT_1")
+
+            marked = pr_comments.mark_comment_state(
+                state_dir,
+                "org/repo#5:thread:PRRT_1",
+                "resolved",
+                now_iso="2026-12-11T10:05:00Z",
+            )
+            self.assertTrue(marked["ok"])
+            self.assertEqual(marked["comment"]["status"], "resolved")
+            self.assertEqual(pr_comments.list_pr_comments(state_dir, status="pending"), [])
+            self.assertEqual(len(pr_comments.list_pr_comments(state_dir, status="resolved")), 1)
 
 
 if __name__ == "__main__":

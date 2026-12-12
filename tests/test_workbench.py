@@ -127,14 +127,20 @@ class TestWorkbenchD1Validation(unittest.TestCase):
 
             init_res = workbench.init_workbench(tmp)
             self.assertTrue(init_res["ok"])
+            self.assertEqual(init_res["views"], [])
             for sub in ("inbox", "notes", "recipes", "archive", ".secretary"):
                 self.assertTrue(os.path.isdir(os.path.join(tmp, sub)))
             for view in workbench.RENDERED_VIEWS:
-                self.assertTrue(os.path.isfile(os.path.join(tmp, view)))
+                self.assertFalse(os.path.exists(os.path.join(tmp, view)))
 
             res2 = workbench.validate_workbench_dir(tmp)
             self.assertTrue(res2["ok"])
             self.assertEqual(res2["code"], "existing_workbench")
+
+            tidy_res = workbench.tidy_workbench(tmp)
+            self.assertTrue(tidy_res["ok"])
+            for view in workbench.RENDERED_VIEWS:
+                self.assertTrue(os.path.isfile(os.path.join(tmp, view)))
 
     def test_rejects_non_empty_non_workbench_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -348,7 +354,7 @@ class TestWorkbenchLedgerAndTidy(unittest.TestCase):
         ):
             with self.assertRaises(OSError):
                 workbench.tidy_workbench(
-                    self.root, mode="periodic", now_iso="2026-12-20T00:00:00Z"
+                    self.root, now_iso="2026-12-20T00:00:00Z"
                 )
 
         remaining_ids = {i["id"] for i in workbench.list_items(self.root)}
@@ -357,7 +363,7 @@ class TestWorkbenchLedgerAndTidy(unittest.TestCase):
             os.path.join(self.root, ".secretary", workbench.LEDGER_FILE), dict
         )
         self.assertIsNone(ledger.get("lastTidyAt"))
-        self.assertIsNone(ledger.get("lastTidyMode"))
+        self.assertNotIn("lastTidyMode", ledger)
 
     def test_tidy_archiving_deterministic_views_and_idempotency(self) -> None:
         # Old closed item (> 14 days before 2026-12-20)
@@ -402,9 +408,10 @@ class TestWorkbenchLedgerAndTidy(unittest.TestCase):
         )
 
         res1 = workbench.tidy_workbench(
-            self.root, mode="periodic", now_iso="2026-12-20T00:00:00Z"
+            self.root, now_iso="2026-12-20T00:00:00Z"
         )
         self.assertTrue(res1["ok"])
+        self.assertNotIn("mode", res1)
         self.assertEqual(res1["archivedCount"], 1)
         self.assertEqual(res1["archiveFile"], os.path.join("archive", "2026-12", "ledger-archive.md"))
         self.assertEqual(res1["dueReminders"], ["R-001"])
@@ -437,7 +444,7 @@ class TestWorkbenchLedgerAndTidy(unittest.TestCase):
 
         # Idempotency check: second tidy produces identical views and no duplicate archive
         res2 = workbench.tidy_workbench(
-            self.root, mode="periodic", now_iso="2026-12-20T00:05:00Z"
+            self.root, now_iso="2026-12-20T00:05:00Z"
         )
         self.assertEqual(res2["archivedCount"], 0)
         with open(archive_md_path, "r", encoding="utf-8") as fh:
@@ -448,6 +455,92 @@ class TestWorkbenchLedgerAndTidy(unittest.TestCase):
             self.assertEqual(fh.read(), tasks_1)
         with open(os.path.join(self.root, "EMPLOYEES.md"), "r", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), emps_1)
+
+
+class TestWorkbenchContextAndConfig(unittest.TestCase):
+    def test_resolve_default_state_dir_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_sec = os.path.join(tmp, "custom-sec")
+            plugin_data = os.path.join(tmp, "plugin-data")
+            fake_home = os.path.join(tmp, "home")
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SECRETARY_STATE_DIR": custom_sec,
+                    "PLUGIN_DATA": plugin_data,
+                    "HOME": fake_home,
+                },
+                clear=False,
+            ):
+                self.assertEqual(
+                    state_store.resolve_default_state_dir(), os.path.abspath(custom_sec)
+                )
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SECRETARY_STATE_DIR": "   ",
+                    "PLUGIN_DATA": plugin_data,
+                    "HOME": fake_home,
+                },
+                clear=False,
+            ):
+                self.assertEqual(
+                    state_store.resolve_default_state_dir(),
+                    os.path.abspath(os.path.join(plugin_data, "state")),
+                )
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SECRETARY_STATE_DIR": "",
+                    "PLUGIN_DATA": "",
+                    "HOME": fake_home,
+                },
+                clear=False,
+            ):
+                self.assertEqual(
+                    state_store.resolve_default_state_dir(),
+                    os.path.abspath(os.path.join(fake_home, ".local", "state", "secretary")),
+                )
+
+    def test_resolve_workbench_initialized_vs_lightweight_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wb_dir = os.path.join(tmp, "wb")
+            workbench.init_workbench(wb_dir)
+            ctx_wb = workbench.resolve_workbench(workbench_arg=wb_dir)
+            self.assertTrue(ctx_wb.has_workbench)
+            self.assertEqual(ctx_wb.root, os.path.abspath(wb_dir))
+            self.assertEqual(
+                ctx_wb.state_dir, os.path.join(os.path.abspath(wb_dir), ".secretary")
+            )
+            self.assertEqual(ctx_wb.cwd, os.path.abspath(wb_dir))
+            self.assertEqual(workbench.require_workbench(ctx_wb), os.path.abspath(wb_dir))
+
+            repo_dir = os.path.join(tmp, "business-repo")
+            os.makedirs(os.path.join(repo_dir, ".git"))
+            sec_state_dir = os.path.join(tmp, "light-state")
+            with mock.patch.dict(
+                os.environ, {"SECRETARY_STATE_DIR": sec_state_dir}, clear=False
+            ):
+                ctx_repo = workbench.resolve_workbench(cwd=repo_dir)
+
+            self.assertFalse(ctx_repo.has_workbench)
+            self.assertIsNone(ctx_repo.root)
+            self.assertEqual(ctx_repo.state_dir, os.path.abspath(sec_state_dir))
+            self.assertEqual(ctx_repo.cwd, os.path.abspath(repo_dir))
+            # Zero pollution: neither .secretary nor state_dir is created
+            self.assertFalse(os.path.exists(os.path.join(repo_dir, ".secretary")))
+            self.assertFalse(os.path.exists(sec_state_dir))
+
+            with self.assertRaises(workbench.WorkbenchValidationError) as exc_ctx:
+                workbench.require_workbench(ctx_repo)
+            self.assertEqual(exc_ctx.exception.code, "workbench_not_initialized")
+
+    def test_default_workbench_config_simplified_cooldowns(self) -> None:
+        cfg = workbench.default_workbench_config()
+        self.assertEqual(cfg["cooldowns"], {"urgentReminderMinutes": 60})
 
 
 if __name__ == "__main__":

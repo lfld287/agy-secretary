@@ -1,12 +1,12 @@
 # PR 评论分诊与闭环参考（Secretary 内置）
 
-本工作台已直接吸收原 `pr-helper` 能力，所有 PR 评论同步、状态机与回复动作均通过 `secretaryctl.py` 完成，不再委托外部 `pr-helper`。
+所有 PR 评论同步、派单、状态机与回复动作均通过 `secretaryctl.py` 完成。以下命令中 `--workbench` 均为可选（在已初始化工作台目录中自动检测 `.secretary/workbench.json`）。
 
 ## 1. 只读同步与列表查看
 
 ```bash
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py radar refresh --workbench .
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr list-comments --workbench . [--status pending|dispatched|awaiting_reviewer|needs_human|auto_fixed|resolved|ignored] [--pr-url <url>]
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py radar refresh
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr list-comments [--status pending|dispatched|awaiting_reviewer|needs_human|auto_fixed|resolved|ignored] [--pr-url <url>]
 ```
 
 ## 2. CI 与评论边界速查
@@ -23,17 +23,22 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr list-comments --workbench . [--
 更新任何评论状态时，**优先直接复制 `pr list-comments` 返回的 `key`**（如 `<repo>#<num>:thread:<PRRT_...>` 或 `<repo>#<num>:issue_comment:<IC_...>`）作为 `--id`，并**必须**携带列表返回的 `fingerprint` 作为 `--expected-fingerprint`，防止评论已更新或已进入终态（`resolved`、`auto_fixed`、`ignored`）时被旧状态覆盖：
 
 ```bash
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment --workbench . \
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment \
   --id "<key>" \
   --status <pending|dispatched|awaiting_reviewer|needs_human|auto_fixed|resolved|ignored> \
   --expected-fingerprint "<fp1:...>" \
   [--note "<原因与摘要>"]
 ```
 
-## 4. 何时派发 worktree Swarm 修复 vs 转人工
+## 4. 派发 worktree Swarm 修复 vs 转人工
 
-秘书本人**严禁**读目标仓库代码 diff 或直接修代码，应先向对应 worktree 的 `agy swarm` 派单（`employee dispatch` 省略 `--execute` 即默认预演，确认后加 `--execute`），并在 `--brief` 中要求下游遵循 **`plan -> work -> cross review`** 及三项核查门禁：
+秘书本人**严禁**读目标仓库代码 diff 或直接修代码，应通过顶层 `dispatch` 向对应 worktree 的 `agy swarm` 派单（不确定时可先加 `--dry-run` 预演）：
 
+```bash
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py dispatch --pr <PR_SPEC> --task check-comments [--thread-id <PRRT_...>] [--comment-id <IC_...>] [--dry-run]
+```
+
+下游遵循 **`plan -> work -> cross review`** 及三项核查门禁：
 1. 核实评论指出的问题在代码/diff 中属实；
 2. 判断修复建议非过度防御；
 3. 判断问题由当前 PR 引入或放大（`git diff <baseRefName>...HEAD`）。
@@ -44,23 +49,23 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment --workbench . \
   - `ReviewThread`（`PRRT_...`）：
     ```bash
     python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr reply-thread --thread-id <PRRT_...> --body "<修复说明与 commit>" --resolve
-    python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment --workbench . --id "<key>" --status auto_fixed --expected-fingerprint "<fp>" --note "<commit/说明>"
+    python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment --id "<key>" --status auto_fixed --expected-fingerprint "<fp>" --note "<commit/说明>"
     ```
   - `IssueComment`（`IC_...`，**严禁 resolve**）：
     ```bash
     python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr reply-comment --repo <owner/name> --pr <num> --body "<修复说明与 commit>"
-    python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment --workbench . --id "<key>" --status auto_fixed --expected-fingerprint "<fp>" --note "<commit/说明>"
+    python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment --id "<key>" --status auto_fixed --expected-fingerprint "<fp>" --note "<commit/说明>"
     ```
 - **任一不满足或存在歧义/阻塞**：严禁改代码或向 GitHub 回复，立即标记为 `needs_human`：
   ```bash
-  python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment --workbench . --id "<key>" --status needs_human --expected-fingerprint "<fp>" --note "<unverified|over_defensive|not_introduced_by_pr|ambiguous|blocked>: <结论与证据>"
+  python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment --id "<key>" --status needs_human --expected-fingerprint "<fp>" --note "<unverified|over_defensive|not_introduced_by_pr|ambiguous|blocked>: <结论与证据>"
   ```
   并在向用户汇报时将所有 `needs_human` 事项**置底**列出，附 PR/评论链接、原因及确认后的 `mark-comment` 处理建议（`resolved` 或 `ignored`）：
 
   ```markdown
   ### Needs Human
   - [owner/repo#42](https://github.com/owner/repo/pull/42) (`PRRT_...`): `over_defensive` — 建议增加的空指针分支已被上游 schema 保证非空。
-    - 确认无需修改后可执行：`secretaryctl.py pr mark-comment --workbench . --id "owner/repo#42:thread:PRRT_..." --status ignored --expected-fingerprint "fp1:..."`
+    - 确认无需修改后可执行：`secretaryctl.py pr mark-comment --id "owner/repo#42:thread:PRRT_..." --status ignored --expected-fingerprint "fp1:..."`
   ```
 
 ## 5. 状态机速查

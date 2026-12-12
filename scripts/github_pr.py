@@ -22,6 +22,7 @@ query($q: String!, $after: String) {
         url
         isDraft
         headRefName
+        headRefOid
         baseRefName
         mergeable
         mergeStateStatus
@@ -179,10 +180,16 @@ def _fetch_required_checks(repo_nwo: str, number: int, runner: Runner, timeout: 
     return None, f"gh pr checks {repo_nwo}#{number} failed (rc={rc}): {msg}"
 
 
-def _collect_scope(scope_term: str, runner: Runner, warnings: list[str], timeout: int) -> tuple[list[dict[str, Any]], bool]:
+def _collect_scope(
+    scope_term: str,
+    runner: Runner,
+    warnings: list[str],
+    timeout: int,
+) -> tuple[list[dict[str, Any]], bool, str | None]:
     prs: list[dict[str, Any]] = []
     after: str | None = None
     had_success = False
+    viewer_login: str | None = None
     while True:
         cmd = ["gh", "api", "graphql", "-f", f"query={_PR_SEARCH_QUERY}", "-f", f"q=is:pr is:open {scope_term}:@me"]
         if after:
@@ -194,6 +201,10 @@ def _collect_scope(scope_term: str, runner: Runner, warnings: list[str], timeout
         if data.get("errors"):
             warnings.append(f"gh graphql errors: {data['errors']}")
         data_root = data.get("data") or {}
+        if isinstance(data_root, dict) and not viewer_login:
+            v_login = (data_root.get("viewer") or {}).get("login")
+            if isinstance(v_login, str) and v_login:
+                viewer_login = v_login
         search = data_root.get("search") if isinstance(data_root, dict) else None
         if not isinstance(search, dict):
             break
@@ -224,6 +235,7 @@ def _collect_scope(scope_term: str, runner: Runner, warnings: list[str], timeout
                     "url": node.get("url"),
                     "isDraft": bool(node.get("isDraft")),
                     "headRefName": node.get("headRefName"),
+                    "headRefOid": node.get("headRefOid"),
                     "baseRefName": node.get("baseRefName"),
                     "mergeable": node.get("mergeable"),
                     "mergeStateStatus": node.get("mergeStateStatus"),
@@ -241,35 +253,43 @@ def _collect_scope(scope_term: str, runner: Runner, warnings: list[str], timeout
             after = page_info["endCursor"]
         else:
             break
-    return prs, had_success
+    return prs, had_success, viewer_login
 
 
 def collect_github_prs(
     scope: str = "involves",
     timeout: int = 20,
     runner: Runner = _run_cmd,
+    repo: str | None = None,
+    fetch_required_checks: bool = True,
 ) -> dict[str, Any]:
     """Collect open GitHub PRs, paginated reviewThreads, issueComments, and required checks."""
     if scope not in ("author", "involves", "review-requested"):
-        return {"ok": False, "prs": [], "warnings": [f"unsupported scope: {scope!r}"]}
+        return {"ok": False, "prs": [], "viewerLogin": None, "warnings": [f"unsupported scope: {scope!r}"]}
 
     scopes = ("author", "involves") if scope == "involves" else (scope,)
+    repo_target = repo.strip().lower() if isinstance(repo, str) and repo.strip() else None
     warnings: list[str] = []
     by_key: dict[tuple[str, int], dict[str, Any]] = {}
     any_ok = False
+    viewer_login: str | None = None
 
     for sc in scopes:
-        found, ok = _collect_scope(sc, runner, warnings, timeout)
+        found, ok, v_login = _collect_scope(sc, runner, warnings, timeout)
         any_ok = any_ok or ok
+        if v_login and not viewer_login:
+            viewer_login = v_login
         for pr in found:
+            if repo_target and str(pr.get("repository") or "").lower() != repo_target:
+                continue
             key = (str(pr["repository"]), int(pr["number"]))
             by_key.setdefault(key, pr)
 
     if not any_ok:
-        return {"ok": False, "prs": [], "warnings": warnings}
+        return {"ok": False, "prs": [], "viewerLogin": viewer_login, "warnings": warnings}
 
     prs = list(by_key.values())
-    if prs:
+    if prs and fetch_required_checks:
         with ThreadPoolExecutor(max_workers=6) as pool:
             futs = [
                 (pr, pool.submit(_fetch_required_checks, pr["repository"], pr["number"], runner, timeout))
@@ -280,8 +300,11 @@ def collect_github_prs(
                 pr["requiredChecks"] = checks
                 if warn:
                     warnings.append(warn)
+    else:
+        for pr in prs:
+            pr["requiredChecks"] = None
 
-    return {"ok": True, "prs": prs, "warnings": warnings}
+    return {"ok": True, "prs": prs, "viewerLogin": viewer_login, "warnings": warnings}
 
 
 def reply_review_thread(

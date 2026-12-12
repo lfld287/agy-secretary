@@ -382,6 +382,7 @@ def resolve_worktree_agent_state(wt: dict[str, Any], agy_state: dict[str, Any]) 
                     "agentType": ag.get("agentType"),
                     "state": ag.get("state"),
                     "isSwarmPrompt": "swarm" in prompt_text.lower() or "swarm" in conv_name.lower(),
+                    "updatedAt": ag.get("updatedAt") or ag.get("lastUpdatedAt") or ag.get("lastActiveAt"),
                 }
             )
 

@@ -14,13 +14,25 @@ from pr_comments import (
     sync_pr_comments,
 )
 import radar
-from radar import _match_worktree, ingest_linear_items, refresh_radar, summarize_radar
+from radar import (
+    _match_worktree,
+    build_brief,
+    format_brief_markdown,
+    ingest_linear_items,
+    reconcile_prs_and_worktrees,
+    refresh_radar,
+    summarize_radar,
+)
 from state_store import PatrolSingletonLock, load_json_safe
 from workbench import (
     RADAR_CACHE_FILE,
+    RENDERED_VIEWS,
     SECRETARY_DIR,
+    WorkbenchContext,
+    add_item,
     init_workbench,
     list_employees,
+    resolve_workbench,
     update_workbench_config,
     upsert_employee,
 )
@@ -57,6 +69,8 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = self._tmp.name
         init_workbench(self.root)
+        self.ctx = resolve_workbench(self.root)
+        self.state_dir = self.ctx.state_dir
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -79,17 +93,17 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         self.assertEqual(comment_fingerprint(c1), comment_fingerprint(c2))
 
         pr_v1 = _make_pr(threads=[{"id": "PRRT_1", "isResolved": False, "path": "a.py", "line": 10, "comments": c1["comments"]}])
-        res1 = sync_pr_comments(self.root, [pr_v1], now_iso="2026-12-01T01:00:00Z")
+        res1 = sync_pr_comments(self.state_dir, [pr_v1], now_iso="2026-12-01T01:00:00Z")
         self.assertEqual(len(res1["added"]), 1)
         cid = res1["added"][0]
-        old_fp = list_pr_comments(self.root)[0]["fingerprint"]
+        old_fp = list_pr_comments(self.state_dir)[0]["fingerprint"]
 
         c_v2 = [{"id": "C2", "author": {"login": "bob"}, "updatedAt": "2026-12-01T02:00:00Z", "body": "Actually also handle empty string"}]
         pr_v2 = _make_pr(threads=[{"id": "PRRT_1", "isResolved": False, "path": "a.py", "line": 10, "comments": c_v2}])
-        res2 = sync_pr_comments(self.root, [pr_v2], now_iso="2026-12-01T02:05:00Z")
+        res2 = sync_pr_comments(self.state_dir, [pr_v2], now_iso="2026-12-01T02:05:00Z")
         self.assertEqual(res2["changed"], [cid])
 
-        stale = mark_comment_state(self.root, cid, "auto_fixed", expected_fingerprint=old_fp, now_iso="2026-12-01T02:06:00Z")
+        stale = mark_comment_state(self.state_dir, cid, "auto_fixed", expected_fingerprint=old_fp, now_iso="2026-12-01T02:06:00Z")
         self.assertFalse(stale["ok"])
         self.assertTrue(stale["staleIgnored"])
         self.assertEqual(stale["reason"], "stale_fingerprint")
@@ -106,21 +120,21 @@ class TestPrCommentsAndRadar(unittest.TestCase):
                 }
             ]
         )
-        sync_pr_comments(self.root, [pr], now_iso="2026-12-01T00:00:00Z")
+        sync_pr_comments(self.state_dir, [pr], now_iso="2026-12-01T00:00:00Z")
         cid = "acme/app#42:thread:PRRT_2"
-        done = mark_comment_state(self.root, cid, "auto_fixed", note="fixed", now_iso="2026-12-01T01:00:00Z")
+        done = mark_comment_state(self.state_dir, cid, "auto_fixed", note="fixed", now_iso="2026-12-01T01:00:00Z")
         self.assertTrue(done["ok"])
 
-        reopen_attempt = mark_comment_state(self.root, cid, "pending", now_iso="2026-12-01T02:00:00Z")
+        reopen_attempt = mark_comment_state(self.state_dir, cid, "pending", now_iso="2026-12-01T02:00:00Z")
         self.assertFalse(reopen_attempt["ok"])
         self.assertTrue(reopen_attempt["terminalProtected"])
 
-        sync_pr_comments(self.root, [pr], now_iso="2026-12-02T00:00:00Z")
-        self.assertEqual(list_pr_comments(self.root, status="auto_fixed")[0]["status"], "auto_fixed")
+        sync_pr_comments(self.state_dir, [pr], now_iso="2026-12-02T00:00:00Z")
+        self.assertEqual(list_pr_comments(self.state_dir, status="auto_fixed")[0]["status"], "auto_fixed")
 
-        pruned = sync_pr_comments(self.root, [], archive_after_days=14, now_iso="2026-12-16T00:00:00Z")
+        pruned = sync_pr_comments(self.state_dir, [], archive_after_days=14, now_iso="2026-12-16T00:00:00Z")
         self.assertEqual(pruned["pruned"], [cid])
-        self.assertEqual(list_pr_comments(self.root, pr_url=pr["url"]), [])
+        self.assertEqual(list_pr_comments(self.state_dir, pr_url=pr["url"]), [])
 
     def test_capabilities_pruning_skips_disabled_modules(self):
         update_workbench_config(
@@ -141,18 +155,18 @@ class TestPrCommentsAndRadar(unittest.TestCase):
             called["gh"] += 1
             return {"ok": True, "prs": []}
 
-        res = refresh_radar(self.root, orca_collector=_orca, agy_collector=_agy, gh_collector=_gh)
+        res = refresh_radar(self.ctx, orca_collector=_orca, agy_collector=_agy, gh_collector=_gh)
         self.assertTrue(res["ok"])
         self.assertEqual(called, {"orca": 0, "agy": 0, "gh": 0})
 
-        lin = ingest_linear_items(self.root, [{"identifier": "ENG-1", "title": "Skip me"}])
+        lin = ingest_linear_items(self.ctx, [{"identifier": "ENG-1", "title": "Skip me"}])
         self.assertTrue(lin["skipped"])
 
     def test_patrol_singleton_lock_prevents_reentry(self):
-        lock_path = os.path.join(self.root, ".secretary", ".radar.lock")
+        lock_path = os.path.join(self.state_dir, ".radar.lock")
         with PatrolSingletonLock(lock_path):
             res = refresh_radar(
-                self.root,
+                self.ctx,
                 orca_collector=lambda: {"ok": True, "worktrees": []},
                 agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
                 gh_collector=lambda: {"ok": True, "prs": []},
@@ -162,7 +176,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
 
     def test_ingest_linear_normalization(self):
         res = ingest_linear_items(
-            self.root,
+            self.ctx,
             [
                 {
                     "identifier": "ENG-101",
@@ -212,7 +226,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         )
 
         ingest_linear_items(
-            self.root,
+            self.ctx,
             [{"identifier": "ENG-101", "title": "Fix auth", "state": "In Progress", "priority": 1, "dueDate": None, "updatedAt": "2026-12-10T00:00:00Z", "url": "https://linear.app/acme/issue/ENG-101", "labels": []}],
             now_iso="2026-12-11T00:00:00Z",
         )
@@ -231,7 +245,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         )
 
         ref = refresh_radar(
-            self.root,
+            self.ctx,
             orca_collector=lambda: {
                 "ok": True,
                 "worktrees": [
@@ -253,9 +267,9 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         done_emp = [e for e in list_employees(self.root) if e["id"] == "E-002"][0]
         self.assertEqual(done_emp["status"], "done")
 
-        mark_comment_state(self.root, "acme/app#42:thread:PRRT_NH", "needs_human", note="Confirm API change")
+        mark_comment_state(self.state_dir, "acme/app#42:thread:PRRT_NH", "needs_human", note="Confirm API change")
 
-        s1 = summarize_radar(self.root, mode="delta", max_chars=4000, now_iso="2026-12-11T01:05:00Z")
+        s1 = summarize_radar(self.ctx, mode="delta", max_chars=4000, now_iso="2026-12-11T01:05:00Z")
         self.assertEqual(len(s1["correlations"]), 1)
         self.assertEqual(s1["correlations"][0]["linear"], "ENG-101")
         self.assertEqual(s1["correlations"][0]["employee"], "E-001")
@@ -265,11 +279,11 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         self.assertIn("required CI failed", s1["markdown"])
         self.assertIn("Unaddressable live AGY", s1["markdown"])
 
-        s2 = summarize_radar(self.root, mode="delta", max_chars=4000, now_iso="2026-12-11T01:06:00Z")
+        s2 = summarize_radar(self.ctx, mode="delta", max_chars=4000, now_iso="2026-12-11T01:06:00Z")
         self.assertEqual(s2["totalChanged"], 0)
         self.assertEqual(s2["stableCounts"]["prs"], 1)
 
-        capped = summarize_radar(self.root, mode="full", max_chars=260, now_iso="2026-12-11T01:07:00Z")
+        capped = summarize_radar(self.ctx, mode="full", max_chars=260, now_iso="2026-12-11T01:07:00Z")
         self.assertLessEqual(len(capped["markdown"]), 260)
         self.assertIn("## Needs Human", capped["markdown"])
 
@@ -320,7 +334,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
                 }
             ],
         )
-        sync_pr_comments(self.root, [pr42, pr99], now_iso="2026-12-01T01:00:00Z")
+        sync_pr_comments(self.state_dir, [pr42, pr99], now_iso="2026-12-01T01:00:00Z")
 
         # Partial scope sync containing only PR #42 (thread resolved, issue comment dropped from last:50 window)
         pr42_updated = _make_pr(
@@ -329,10 +343,10 @@ class TestPrCommentsAndRadar(unittest.TestCase):
             threads=[],
             issue_comments=[],
         )
-        res = sync_pr_comments(self.root, [pr42_updated], now_iso="2026-12-01T02:00:00Z")
+        res = sync_pr_comments(self.state_dir, [pr42_updated], now_iso="2026-12-01T02:00:00Z")
         self.assertEqual(res["resolved"], ["acme/app#42:thread:PRRT_42"])
 
-        by_key = {c["key"]: c["status"] for c in list_pr_comments(self.root)}
+        by_key = {c["key"]: c["status"] for c in list_pr_comments(self.state_dir)}
         self.assertEqual(by_key["acme/app#42:thread:PRRT_42"], "resolved")
         self.assertEqual(by_key["acme/app#42:issue_comment:IC_42"], "pending")
         self.assertEqual(by_key["acme/app#99:thread:PRRT_99"], "pending")
@@ -346,20 +360,20 @@ class TestPrCommentsAndRadar(unittest.TestCase):
             issue_comments=[],
         )
         pr99_incomplete["reviewThreadsIncomplete"] = True
-        res2 = sync_pr_comments(self.root, [pr99_incomplete], now_iso="2026-12-01T03:00:00Z")
+        res2 = sync_pr_comments(self.state_dir, [pr99_incomplete], now_iso="2026-12-01T03:00:00Z")
         self.assertEqual(res2["resolved"], [])
-        by_key2 = {c["key"]: c["status"] for c in list_pr_comments(self.root)}
+        by_key2 = {c["key"]: c["status"] for c in list_pr_comments(self.state_dir)}
         self.assertEqual(by_key2["acme/app#99:thread:PRRT_99"], "pending")
 
     def test_summarize_radar_brief_and_full_show_active_details_after_delta(self):
         ingest_linear_items(
-            self.root,
+            self.ctx,
             [{"identifier": "ENG-50", "title": "Brief contract", "state": "In Progress", "priority": 2, "dueDate": None, "updatedAt": "2026-12-11T00:00:00Z", "url": "https://linear.app/acme/issue/ENG-50", "labels": []}],
             now_iso="2026-12-11T00:00:00Z",
         )
         pr = _make_pr(number=50, title="ENG-50 pr")
         refresh_radar(
-            self.root,
+            self.ctx,
             orca_collector=lambda: {"ok": True, "worktrees": [{"id": "wt-50", "path": self.root, "branchShort": "feat/50", "agents": [], "liveTerminalCount": 0}]},
             agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
             gh_collector=lambda: {"ok": True, "prs": [pr]},
@@ -367,13 +381,13 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         )
 
         # First delta records fingerprints, second delta shows no changes
-        summarize_radar(self.root, mode="delta", now_iso="2026-12-11T00:02:00Z")
-        d2 = summarize_radar(self.root, mode="delta", now_iso="2026-12-11T00:03:00Z")
+        summarize_radar(self.ctx, mode="delta", now_iso="2026-12-11T00:02:00Z")
+        d2 = summarize_radar(self.ctx, mode="delta", now_iso="2026-12-11T00:03:00Z")
         self.assertEqual(d2["totalChanged"], 0)
         self.assertIn("_No changes_", d2["markdown"])
 
         for mode in ("brief", "full"):
-            summary = summarize_radar(self.root, mode=mode, now_iso="2026-12-11T00:04:00Z")
+            summary = summarize_radar(self.ctx, mode=mode, now_iso="2026-12-11T00:04:00Z")
             self.assertEqual(summary["totalChanged"], 3)
             self.assertNotIn("_No changes_", summary["markdown"])
             self.assertIn("ENG-50", summary["markdown"])
@@ -381,10 +395,10 @@ class TestPrCommentsAndRadar(unittest.TestCase):
             self.assertIn("acme/app#50", summary["markdown"])
 
     def test_ingest_linear_incremental_merge_terminal_removal_replace_and_fetched_at(self):
-        cache_path = os.path.join(self.root, SECRETARY_DIR, RADAR_CACHE_FILE)
+        cache_path = os.path.join(self.state_dir, RADAR_CACHE_FILE)
 
         r1 = ingest_linear_items(
-            self.root,
+            self.ctx,
             [
                 {"identifier": "ENG-1", "title": "First", "state": "In Progress"},
                 {"identifier": "ENG-2", "title": "Second", "state": "Todo"},
@@ -397,7 +411,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
 
         # Default incremental merge: updates/adds active, removes Done/Canceled/Completed/Cancelled
         r2 = ingest_linear_items(
-            self.root,
+            self.ctx,
             [
                 {"identifier": "ENG-1", "title": "First", "state": "Done"},
                 {"identifier": "ENG-3", "title": "Third", "state": "In Progress"},
@@ -413,7 +427,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
 
         # Full replacement with replace=True
         r3 = ingest_linear_items(
-            self.root,
+            self.ctx,
             [{"identifier": "ENG-9", "title": "Fresh only", "state": "Todo"}],
             replace=True,
             now_iso="2026-12-11T03:00:00Z",
@@ -423,11 +437,11 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         self.assertEqual(cache3["fetchedAt"], "2026-12-11T03:00:00Z")
 
     def test_ingest_linear_shape_validation_and_active_snapshot_replace(self):
-        cache_path = os.path.join(self.root, SECRETARY_DIR, RADAR_CACHE_FILE)
+        cache_path = os.path.join(self.state_dir, RADAR_CACHE_FILE)
 
         # Initial active snapshot with two issues
         r1 = ingest_linear_items(
-            self.root,
+            self.ctx,
             [
                 {"identifier": "ENG-10", "title": "Moves to done", "state": "In Progress"},
                 {"identifier": "ENG-11", "title": "Stays active", "state": "Todo"},
@@ -439,7 +453,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
 
         # Dict wrapper {"items": [...]} with replace=True removes ENG-10 (now Done, excluded from active snapshot)
         r2 = ingest_linear_items(
-            self.root,
+            self.ctx,
             {
                 "items": [
                     {"identifier": "ENG-11", "title": "Stays active", "state": "In Progress"},
@@ -463,7 +477,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         for bad in invalid_payloads:
             for replace_flag in (True, False):
                 with self.assertRaises(ValueError):
-                    ingest_linear_items(self.root, bad, replace=replace_flag, now_iso="2026-12-11T03:00:00Z")
+                    ingest_linear_items(self.ctx, bad, replace=replace_flag, now_iso="2026-12-11T03:00:00Z")
                 cache, _ = load_json_safe(cache_path, dict)
                 self.assertEqual([it["identifier"] for it in cache["sources"]["linear"]["items"]], ["ENG-11", "ENG-12"])
                 self.assertEqual([it["identifier"] for it in cache["linearIssues"]], ["ENG-11", "ENG-12"])
@@ -472,7 +486,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         wt_path = os.path.join(self.root, "wt-keep")
         os.makedirs(wt_path, exist_ok=True)
         refresh_radar(
-            self.root,
+            self.ctx,
             orca_collector=lambda: {
                 "ok": True,
                 "worktrees": [{"id": "wt-keep", "path": wt_path, "branchShort": "feat/keep", "agents": [], "liveTerminalCount": 0}],
@@ -484,14 +498,14 @@ class TestPrCommentsAndRadar(unittest.TestCase):
 
         # Second refresh fails on orca
         refresh_radar(
-            self.root,
+            self.ctx,
             orca_collector=lambda: {"ok": False, "worktrees": [], "warnings": ["orca unreachable"]},
             agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
             gh_collector=lambda: {"ok": True, "prs": []},
             now_iso="2026-12-11T01:05:00Z",
         )
 
-        cache, _ = load_json_safe(os.path.join(self.root, SECRETARY_DIR, RADAR_CACHE_FILE), dict)
+        cache, _ = load_json_safe(os.path.join(self.state_dir, RADAR_CACHE_FILE), dict)
         self.assertFalse(cache["sources"]["orca"]["ok"])
         self.assertEqual([w["id"] for w in cache["worktrees"]], ["wt-keep"])
         self.assertEqual([w["id"] for w in cache["sources"]["orca"]["worktrees"]], ["wt-keep"])
@@ -537,7 +551,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
 
         with mock.patch.object(radar, "list_employees", side_effect=_racy_list_employees):
             ref = refresh_radar(
-                self.root,
+                self.ctx,
                 orca_collector=lambda: {
                     "ok": True,
                     "worktrees": [
@@ -554,6 +568,270 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         emps = {e["id"]: e for e in list_employees(self.root)}
         self.assertEqual(emps["E-001"]["status"], "needs_human")
         self.assertEqual(emps["E-002"]["status"], "done")
+
+    def test_lightweight_mode_zero_cwd_pollution_and_repo_checks_passthrough(self):
+        with tempfile.TemporaryDirectory() as cwd_dir, tempfile.TemporaryDirectory() as state_parent:
+            state_dir = os.path.join(state_parent, "nested-state")
+            ctx = WorkbenchContext(root=None, has_workbench=False, state_dir=state_dir, cwd=cwd_dir)
+
+            captured: dict[str, object] = {}
+
+            def _gh(scope="involves", repo=None, fetch_required_checks=True, timeout=20):
+                captured.update(
+                    {
+                        "scope": scope,
+                        "repo": repo,
+                        "fetch_required_checks": fetch_required_checks,
+                    }
+                )
+                return {"ok": True, "prs": [{**_make_pr(repo="acme/app", number=77), "requiredChecks": None}]}
+
+            ref = refresh_radar(
+                ctx,
+                scope="author",
+                repo="acme/app",
+                fetch_required_checks=False,
+                orca_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
+                agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
+                gh_collector=_gh,
+                now_iso="2026-12-11T03:00:00Z",
+            )
+            self.assertTrue(ref["ok"])
+            self.assertEqual(captured, {"scope": "author", "repo": "acme/app", "fetch_required_checks": False})
+            self.assertEqual(os.listdir(cwd_dir), [])
+            self.assertTrue(os.path.isfile(os.path.join(state_dir, RADAR_CACHE_FILE)))
+            self.assertTrue(os.path.isfile(os.path.join(state_dir, ".radar.lock")))
+            self.assertTrue(os.path.isfile(os.path.join(state_dir, "pr_comments.json")))
+
+            brief = build_brief(
+                ctx,
+                scope="author",
+                repo="acme/app",
+                fetch_required_checks=False,
+                orca_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
+                agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
+                gh_collector=_gh,
+                now_iso="2026-12-11T03:05:00Z",
+            )
+            self.assertTrue(brief["ok"])
+            self.assertFalse(brief["hasWorkbench"])
+            self.assertIsNone(brief["workbench"])
+            self.assertEqual(brief["prs"][0]["requiredChecksState"], "unknown")
+            self.assertEqual(os.listdir(cwd_dir), [])
+            self.assertFalse(os.path.exists(os.path.join(cwd_dir, SECRETARY_DIR)))
+
+    def test_reconcile_prs_and_worktrees_link_mismatch_filters_and_action_states(self):
+        repos = [
+            {"id": "repo-app", "nameWithOwner": "acme/app", "defaultBranch": "develop"},
+            {"id": "repo-web", "nameWithOwner": "acme/web", "defaultBranch": "main"},
+        ]
+        prs = [
+            # Exact linkedPR match -> linkMismatch False, ready_to_merge
+            {
+                **_make_pr(repo="acme/app", number=10, branch="feat/clean", required_checks=[{"name": "ci", "bucket": "pass"}]),
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+            },
+            # Matched by repo+branch, missing linkedPR -> linkMismatch True, needs_ci
+            {
+                **_make_pr(repo="acme/app", number=11, branch="feat/unlinked-pr", required_checks=[{"name": "unit", "bucket": "fail"}]),
+            },
+            # Matched by repo+branch, linkedPR points to wrong PR #999 -> linkMismatch True, needs_conflict
+            {
+                **_make_pr(repo="acme/app", number=12, branch="feat/wrong-link", required_checks=[]),
+                "mergeable": "CONFLICTING",
+                "mergeStateStatus": "DIRTY",
+            },
+            # Same branch name in different repo acme/web must NOT match acme/app worktree; draft state
+            {
+                **_make_pr(repo="acme/web", number=13, branch="feat/clean", required_checks=[{"name": "lint", "bucket": "pending"}]),
+                "isDraft": True,
+            },
+            # Unresolved comments -> needs_comments
+            {
+                **_make_pr(
+                    repo="acme/app",
+                    number=14,
+                    branch="feat/comments",
+                    threads=[{"id": "PRRT_1", "isResolved": False, "comments": []}],
+                    required_checks=[{"name": "ci", "bucket": "pass"}],
+                ),
+            },
+            # Review pending with pending CI
+            {
+                **_make_pr(
+                    repo="acme/app",
+                    number=15,
+                    branch="feat/pending",
+                    required_checks=[{"name": "ci", "bucket": "pending"}],
+                ),
+                "reviewDecision": "REVIEW_REQUIRED",
+            },
+        ]
+        worktrees = [
+            {"id": "wt-clean", "repoId": "repo-app", "path": "/work/wt-clean", "branchShort": "feat/clean", "linkedPR": {"number": 10}, "remotes": ["acme/app"]},
+            {"id": "wt-missing-link", "repoId": "repo-app", "path": "/work/wt-missing", "branchShort": "feat/unlinked-pr", "linkedPR": None, "remotes": ["acme/app"]},
+            {"id": "wt-wrong-link", "repoId": "repo-app", "path": "/work/wt-wrong", "branchShort": "feat/wrong-link", "linkedPR": {"number": 999}, "remotes": ["acme/app"]},
+            # Should be filtered from unlinkedWorktrees:
+            {"id": "wt-main", "repoId": "repo-web", "path": "/work/main", "branchShort": "main", "isMainWorktree": False},
+            {"id": "wt-master", "repoId": "repo-web", "path": "/work/master", "branchShort": "master"},
+            {"id": "wt-default", "repoId": "repo-app", "path": "/work/dev", "branchShort": "develop"},
+            {"id": "wt-is-main", "repoId": "repo-app", "path": "/work/is-main", "branchShort": "custom-base", "isMainWorktree": True},
+            {"id": "wt-archived", "repoId": "repo-app", "path": "/work/arch", "branchShort": "feat/old", "isArchived": True},
+            {"id": "wt-tmp", "repoId": "repo-app", "path": "/tmp/scratch-wt", "branchShort": "feat/scratch"},
+            {"id": "wt-priv-tmp", "repoId": "repo-app", "path": "/private/tmp/scratch-2", "branchShort": "feat/scratch2"},
+            {"id": "wt-nopr-comment", "repoId": "repo-app", "path": "/work/exp", "branchShort": "feat/exp", "comment": "local probe [no-pr]"},
+            {"id": "wt-nopr-name", "repoId": "repo-app", "path": "/work/exp2", "branchShort": "feat/exp2", "name": "spike [NO-PR]"},
+            {"id": "wt-bound-other", "repoId": "repo-web", "path": "/work/bound", "branchShort": "feat/bound", "linkedPR": {"number": 500}},
+            # Should remain in unlinkedWorktrees:
+            {"id": "wt-wip", "repoId": "repo-app", "path": "/work/wip", "branchShort": "feat/wip", "dirtyCount": 3},
+        ]
+
+        res = reconcile_prs_and_worktrees(prs, worktrees, repos=repos)
+        by_num = {p["number"]: p for p in res["prs"]}
+
+        self.assertEqual(by_num[10]["worktree"]["id"], "wt-clean")
+        self.assertFalse(by_num[10]["linkMismatch"])
+        self.assertEqual(by_num[10]["requiredChecksState"], "passed")
+        self.assertEqual(by_num[10]["prActionState"], "ready_to_merge")
+
+        self.assertEqual(by_num[11]["worktree"]["id"], "wt-missing-link")
+        self.assertTrue(by_num[11]["linkMismatch"])
+        self.assertEqual(by_num[11]["requiredChecksState"], "failed")
+        self.assertEqual(by_num[11]["prActionState"], "needs_ci")
+
+        self.assertEqual(by_num[12]["worktree"]["id"], "wt-wrong-link")
+        self.assertTrue(by_num[12]["linkMismatch"])
+        self.assertEqual(by_num[12]["requiredChecksState"], "none")
+        self.assertEqual(by_num[12]["prActionState"], "needs_conflict")
+
+        self.assertIsNone(by_num[13]["worktree"])
+        self.assertFalse(by_num[13]["linkMismatch"])
+        self.assertEqual(by_num[13]["requiredChecksState"], "pending")
+        self.assertEqual(by_num[13]["prActionState"], "draft")
+
+        self.assertEqual(by_num[14]["unresolvedCount"], 1)
+        self.assertEqual(by_num[14]["prActionState"], "needs_comments")
+
+        self.assertEqual(by_num[15]["requiredChecksState"], "pending")
+        self.assertEqual(by_num[15]["prActionState"], "review_pending")
+
+        self.assertEqual([w["id"] for w in res["unlinkedWorktrees"]], ["wt-wip"])
+
+    def test_build_brief_and_format_markdown_lightweight_and_workbench_modes(self):
+        # Workbench mode: populate ledger items, inbox, and employees; ensure read-only (no views rendered)
+        add_item(self.root, kind="todo", title="Ship v2", priority="urgent", due_at="2026-12-10T00:00:00Z", now_iso="2026-12-10T00:00:00Z")
+        add_item(self.root, kind="decision", title="Approve API schema", priority="normal", now_iso="2026-12-10T00:00:00Z")
+        upsert_employee(self.root, emp_id="E-010", title="Blocked worker", status="needs_human", last_progress="Waiting on creds", branch="feat/blocked")
+        with open(os.path.join(self.root, "inbox", "brief-note.md"), "w", encoding="utf-8") as fh:
+            fh.write("inbox item\n")
+
+        pr_conflict = {
+            **_make_pr(
+                repo="acme/app",
+                number=88,
+                title="Fix | pipe title",
+                branch="feat/conflict",
+                required_checks=[{"name": "ci/build", "bucket": "fail"}],
+            ),
+            "mergeable": "CONFLICTING",
+        }
+        orca_payload = {
+            "ok": True,
+            "repos": [{"id": "r1", "nameWithOwner": "acme/app", "defaultBranch": "main"}],
+            "worktrees": [
+                {"id": "wt-88", "repoId": "r1", "path": "/work/wt-88", "branchShort": "feat/conflict", "remotes": ["acme/app"], "agents": [], "liveTerminalCount": 0},
+                {"id": "wt-orphan", "repoId": "r1", "path": "/work/wt-orphan", "branchShort": "feat/orphan", "dirtyCount": 2, "agents": [], "liveTerminalCount": 0},
+            ],
+        }
+        agy_payload = {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}}
+
+        wb_brief = build_brief(
+            self.ctx,
+            orca_collector=lambda: orca_payload,
+            agy_collector=lambda: agy_payload,
+            gh_collector=lambda: {"ok": True, "prs": [pr_conflict]},
+            now_iso="2026-12-11T04:00:00Z",
+        )
+        self.assertTrue(wb_brief["ok"])
+        self.assertTrue(wb_brief["hasWorkbench"])
+        self.assertIsNotNone(wb_brief["workbench"])
+        self.assertEqual(len(wb_brief["workbench"]["openItems"]), 2)
+        self.assertEqual(len(wb_brief["workbench"]["urgentItems"]), 1)
+        self.assertEqual(wb_brief["workbench"]["inboxFiles"], ["brief-note.md"])
+        self.assertEqual(len(wb_brief["workbench"]["activeEmployees"]), 1)
+
+        # Must NEVER call render_views or create rendered view files in workbench root
+        for view in RENDERED_VIEWS:
+            self.assertFalse(os.path.exists(os.path.join(self.root, view)))
+
+        md = wb_brief["markdown"]
+        self.assertEqual(md, format_brief_markdown(wb_brief))
+        idx_pr = md.find("## PR Sync")
+        idx_unlinked = md.find("## Unlinked Worktrees")
+        idx_wb = md.find("## Workbench Summary")
+        idx_nh = md.rfind("## Needs Human")
+        self.assertTrue(0 <= idx_pr < idx_unlinked < idx_wb < idx_nh)
+        self.assertIn("Fix \\| pipe title", md)
+        self.assertIn("wt-orphan", md)
+        self.assertIn("brief-note.md", md)
+        self.assertIn("Decision [D-001] Approve API schema", md)
+        self.assertIn("Employee [E-010] Blocked worker", md)
+        self.assertIn("required CI failed", md)
+        self.assertIn("merge conflict", md)
+        self.assertIn("linkedPR is missing/mismatched", md)
+
+        # Lightweight mode markdown omits Workbench Summary and keeps Needs Human at bottom
+        with tempfile.TemporaryDirectory() as lw_cwd, tempfile.TemporaryDirectory() as lw_state:
+            lw_ctx = WorkbenchContext(root=None, has_workbench=False, state_dir=lw_state, cwd=lw_cwd)
+            lw_brief = build_brief(
+                lw_ctx,
+                orca_collector=lambda: orca_payload,
+                agy_collector=lambda: agy_payload,
+                gh_collector=lambda: {"ok": True, "prs": [pr_conflict]},
+                now_iso="2026-12-11T04:05:00Z",
+            )
+            self.assertTrue(lw_brief["ok"])
+            self.assertFalse(lw_brief["hasWorkbench"])
+            self.assertIsNone(lw_brief["workbench"])
+            lw_md = lw_brief["markdown"]
+            self.assertNotIn("## Workbench Summary", lw_md)
+            self.assertTrue(0 <= lw_md.find("## PR Sync") < lw_md.find("## Unlinked Worktrees") < lw_md.rfind("## Needs Human"))
+            self.assertEqual(os.listdir(lw_cwd), [])
+
+    def test_format_brief_markdown_busy_and_warnings(self):
+        busy_md = format_brief_markdown(
+            {
+                "ok": False,
+                "status": "busy",
+                "reason": "radar_refresh_in_progress",
+                "generatedAt": "2026-12-11T05:00:00Z",
+                "hasWorkbench": False,
+                "warnings": ["another refresh holds .radar.lock"],
+            }
+        )
+        self.assertIn("Status: `busy`", busy_md)
+        self.assertIn("radar_refresh_in_progress", busy_md)
+        self.assertNotIn("_No open PRs._", busy_md)
+        self.assertIn("## Warnings", busy_md)
+        self.assertIn("- another refresh holds .radar.lock", busy_md)
+
+        warn_md = format_brief_markdown(
+            {
+                "ok": True,
+                "status": "ok",
+                "generatedAt": "2026-12-11T05:05:00Z",
+                "hasWorkbench": False,
+                "prs": [],
+                "unlinkedWorktrees": [],
+                "needsHuman": [{"label": "Check failed"}],
+                "warnings": ["gh_cli_timeout", "orca_partial_warning"],
+            }
+        )
+        self.assertIn("## Warnings", warn_md)
+        self.assertIn("- gh_cli_timeout", warn_md)
+        self.assertIn("- orca_partial_warning", warn_md)
+        self.assertTrue(0 <= warn_md.find("## Warnings") < warn_md.rfind("## Needs Human"))
 
 
 if __name__ == "__main__":

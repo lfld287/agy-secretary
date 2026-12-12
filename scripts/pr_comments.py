@@ -15,7 +15,6 @@ except ImportError:  # pragma: no cover
 
 PR_COMMENTS_FILE = "pr_comments.json"
 LOCK_FILE = ".lock"
-SECRETARY_DIR = ".secretary"
 
 COMMENT_STATUSES = frozenset(
     {
@@ -77,12 +76,12 @@ _QUOTE_LINE_RE = re.compile(r"(?m)^\s*>.*$")
 _VISIBLE_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 
-def _state_path(workbench_root: str) -> str:
-    return os.path.join(os.path.abspath(workbench_root), SECRETARY_DIR, PR_COMMENTS_FILE)
+def _state_path(state_dir: str) -> str:
+    return os.path.join(os.path.abspath(state_dir), PR_COMMENTS_FILE)
 
 
-def _lock_path(workbench_root: str) -> str:
-    return os.path.join(os.path.abspath(workbench_root), SECRETARY_DIR, LOCK_FILE)
+def _lock_path(state_dir: str) -> str:
+    return os.path.join(os.path.abspath(state_dir), LOCK_FILE)
 
 
 def _default_state() -> dict[str, Any]:
@@ -155,9 +154,17 @@ def comment_fingerprint(comment: dict[str, Any]) -> str:
     return "fp1:" + _sha256_hex(canonical)[:16]
 
 
-def _is_noise_issue_comment(body: str, author: str, is_bot: bool, pr_author: str) -> bool:
+def _is_noise_issue_comment(
+    body: str,
+    author: str,
+    is_bot: bool,
+    pr_author: str,
+    viewer_login: str | None = None,
+) -> bool:
     author_lower = author.lower()
     if pr_author and author_lower == pr_author.lower():
+        return True
+    if viewer_login and author_lower == viewer_login.lower():
         return True
     base_login = author_lower[:-5] if author_lower.endswith("[bot]") else author_lower
     if is_bot and base_login in _KNOWN_CI_BOTS:
@@ -169,11 +176,13 @@ def _is_noise_issue_comment(body: str, author: str, is_bot: bool, pr_author: str
     return len(_VISIBLE_CHAR_RE.findall(effective)) < 4
 
 
-def _normalize_pr_items(pr: dict[str, Any]) -> list[dict[str, Any]]:
+def normalize_pr_items(pr: dict[str, Any], viewer_login: str | None = None) -> list[dict[str, Any]]:
+    """Normalize a PR's unresolved reviewThreads and non-noise issueComments into state items."""
     repo = str(pr.get("repository") or pr.get("repo") or "")
     pr_num = int(pr.get("number") or 0)
     pr_url = pr.get("url")
     pr_author = str(pr.get("author") or "")
+    self_logins = {s.lower() for s in (pr_author, viewer_login or "") if s}
     items: list[dict[str, Any]] = []
 
     raw_threads = pr.get("reviewThreads") or pr.get("unresolvedThreads") or []
@@ -190,7 +199,7 @@ def _normalize_pr_items(pr: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         tid = str(t.get("id") or "")
         author, is_bot = _extract_author(last.get("author"))
-        awaiting = bool(pr_author and author and author.lower() == pr_author.lower())
+        awaiting = bool(author and author.lower() in self_logins)
         item: dict[str, Any] = {
             "key": f"{repo}#{pr_num}:thread:{tid}",
             "kind": "review_thread",
@@ -218,7 +227,7 @@ def _normalize_pr_items(pr: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         body = str(ic.get("body") or "")
         author, is_bot = _extract_author(ic.get("author"))
-        if _is_noise_issue_comment(body, author, is_bot, pr_author):
+        if _is_noise_issue_comment(body, author, is_bot, pr_author, viewer_login=viewer_login):
             continue
         cid = str(ic.get("id") or "")
         item = {
@@ -262,13 +271,14 @@ def _rebuild_needs_human(items: dict[str, dict[str, Any]]) -> list[dict[str, Any
 
 
 def sync_pr_comments(
-    workbench_root: str,
+    state_dir: str,
     prs: list[dict[str, Any]],
     *,
     archive_after_days: int = 14,
     now_iso: str | None = None,
+    viewer_login: str | None = None,
 ) -> dict[str, Any]:
-    """Sync latest PR comments into .secretary/pr_comments.json under lock."""
+    """Sync latest PR comments into <state_dir>/pr_comments.json under lock."""
     ts = now_iso or utc_now_iso()
     now_epoch = parse_iso_ts(ts) or 0.0
     prune_cutoff = now_epoch - max(0, int(archive_after_days)) * 86400
@@ -305,7 +315,7 @@ def sync_pr_comments(
                 if isinstance(ic, dict) and ic.get("isMinimized") and ic.get("id"):
                     minimized_issue_comment_keys.add(f"{repo}#{pr_num}:issue_comment:{ic['id']}")
 
-            for item in _normalize_pr_items(pr):
+            for item in normalize_pr_items(pr, viewer_login=viewer_login or pr.get("viewerLogin")):
                 key = item["key"]
                 seen_keys.add(key)
                 fp = item["fingerprint"]
@@ -395,12 +405,13 @@ def sync_pr_comments(
         summary["needsHuman"] = list(state["needsHuman"])
         summary["total"] = len(items)
 
-    update_state_locked(_state_path(workbench_root), _lock_path(workbench_root), _default_state, _mutate)
+    os.makedirs(os.path.abspath(state_dir), exist_ok=True)
+    update_state_locked(_state_path(state_dir), _lock_path(state_dir), _default_state, _mutate)
     return summary
 
 
 def mark_comment_state(
-    workbench_root: str,
+    state_dir: str,
     comment_id: str,
     new_state: str,
     *,
@@ -450,20 +461,21 @@ def mark_comment_state(
         state["updatedAt"] = ts
         result_box.append({"ok": True, "comment": dict(rec)})
 
-    update_state_locked(_state_path(workbench_root), _lock_path(workbench_root), _default_state, _mutate)
+    os.makedirs(os.path.abspath(state_dir), exist_ok=True)
+    update_state_locked(_state_path(state_dir), _lock_path(state_dir), _default_state, _mutate)
     return result_box[0]
 
 
 def list_pr_comments(
-    workbench_root: str,
+    state_dir: str,
     *,
     status: str | None = None,
     pr_url: str | None = None,
 ) -> list[dict[str, Any]]:
-    """List PR comments from .secretary/pr_comments.json with optional status/pr_url filters."""
+    """List PR comments from <state_dir>/pr_comments.json with optional status/pr_url filters."""
     if status is not None and status not in COMMENT_STATUSES:
         raise ValueError(f"Unsupported comment status: {status!r}")
-    state, _ = load_json_safe(_state_path(workbench_root), _default_state)
+    state, _ = load_json_safe(_state_path(state_dir), _default_state)
     items = state.get("items") or {}
     out: list[dict[str, Any]] = []
     for key in sorted(items):

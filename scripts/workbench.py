@@ -4,6 +4,7 @@ import errno
 import os
 import shutil
 import tempfile
+from dataclasses import dataclass
 from typing import Any
 
 try:
@@ -11,6 +12,7 @@ try:
         atomic_write_json,
         load_json_safe,
         parse_iso_ts,
+        resolve_default_state_dir,
         update_state_locked,
         utc_now_iso,
     )
@@ -19,6 +21,7 @@ except ImportError:  # pragma: no cover
         atomic_write_json,
         load_json_safe,
         parse_iso_ts,
+        resolve_default_state_dir,
         update_state_locked,
         utc_now_iso,
     )
@@ -61,6 +64,49 @@ class WorkbenchValidationError(ValueError):
         self.details = details or {}
 
 
+@dataclass(frozen=True)
+class WorkbenchContext:
+    """Resolved workbench and state-directory context for a command or hook."""
+
+    root: str | None
+    has_workbench: bool
+    state_dir: str
+    cwd: str
+
+
+def resolve_workbench(
+    workbench_arg: str | None = None, cwd: str | None = None
+) -> WorkbenchContext:
+    """Resolve whether target has an initialized workbench without triggering D1 or creating files."""
+    raw_target = workbench_arg if workbench_arg else (cwd or os.getcwd())
+    target = os.path.abspath(os.path.expanduser(str(raw_target)))
+    cfg_path = os.path.join(target, SECRETARY_DIR, WORKBENCH_CONFIG)
+    if os.path.isfile(cfg_path):
+        return WorkbenchContext(
+            root=target,
+            has_workbench=True,
+            state_dir=os.path.join(target, SECRETARY_DIR),
+            cwd=target,
+        )
+    return WorkbenchContext(
+        root=None,
+        has_workbench=False,
+        state_dir=resolve_default_state_dir(),
+        cwd=target,
+    )
+
+
+def require_workbench(ctx: WorkbenchContext) -> str:
+    """Return initialized workbench root or raise WorkbenchValidationError."""
+    if ctx.has_workbench and ctx.root:
+        return ctx.root
+    raise WorkbenchValidationError(
+        f"No initialized secretary workbench at {ctx.cwd}",
+        code="workbench_not_initialized",
+        details={"cwd": ctx.cwd, "stateDir": ctx.state_dir},
+    )
+
+
 def default_workbench_config() -> dict[str, Any]:
     """Return the default workbench.json configuration."""
     return {
@@ -73,10 +119,6 @@ def default_workbench_config() -> dict[str, Any]:
         },
         "cooldowns": {
             "urgentReminderMinutes": 60,
-            "radarStaleMinutes": 30,
-            "tidyStaleMinutes": 240,
-            "inboxBacklogThreshold": 5,
-            "nonUrgentGapMinutes": 15,
         },
         "archiveAfterDays": 14,
         "linear": {
@@ -94,7 +136,6 @@ def _default_ledger() -> dict[str, Any]:
         "employees": [],
         "nextIds": {"T": 1, "R": 1, "F": 1, "D": 1, "E": 1},
         "lastTidyAt": None,
-        "lastTidyMode": None,
     }
 
 
@@ -230,7 +271,7 @@ def validate_workbench_dir(cwd: str, allow_force: bool = False) -> dict[str, Any
 
 
 def init_workbench(root: str, allow_force: bool = False) -> dict[str, Any]:
-    """Validate and initialize workbench directories, config, ledger, and initial views."""
+    """Validate and initialize workbench directories, config, and ledger."""
     check = validate_workbench_dir(root, allow_force=allow_force)
     if not check["ok"]:
         raise WorkbenchValidationError(check["reason"], code=check["code"], details=check)
@@ -250,12 +291,11 @@ def init_workbench(root: str, allow_force: bool = False) -> dict[str, Any]:
     )
     warnings.extend(ledger_warns)
 
-    render_views(abs_root)
     return {
         "ok": True,
         "root": abs_root,
         "validation": check,
-        "views": list(RENDERED_VIEWS),
+        "views": [],
         "warnings": warnings,
     }
 
@@ -840,12 +880,9 @@ def render_views(
 
 
 def tidy_workbench(
-    root: str, mode: str = "periodic", now_iso: str | None = None
+    root: str, now_iso: str | None = None
 ) -> dict[str, Any]:
     """Run workbench tidy: check due items/inbox, archive aged closed items, render views."""
-    if mode not in ("enter", "periodic", "exit"):
-        raise ValueError(f"Unsupported tidy mode: {mode!r}")
-
     abs_root = os.path.abspath(root)
     ts_iso = now_iso or utc_now_iso()
     now_epoch = parse_iso_ts(ts_iso)
@@ -876,7 +913,6 @@ def tidy_workbench(
         archived_box[:] = to_archive
         ledger["items"] = kept
         ledger["lastTidyAt"] = ts_iso
-        ledger["lastTidyMode"] = mode
 
     ledger, ledger_warns = update_state_locked(
         _sec_path(abs_root, LEDGER_FILE), _lock_path(abs_root), _default_ledger, _mutate
@@ -896,7 +932,6 @@ def tidy_workbench(
 
     return {
         "ok": True,
-        "mode": mode,
         "root": abs_root,
         "dueReminders": [i["id"] for i in due_items],
         "unprocessedInbox": inbox_files,

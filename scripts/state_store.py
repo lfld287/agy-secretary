@@ -57,6 +57,23 @@ def utc_now_iso(now_ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def resolve_default_state_dir() -> str:
+    """Resolve the lightweight default state directory without creating it.
+
+    Priority:
+    1. $SECRETARY_STATE_DIR (if non-empty)
+    2. $PLUGIN_DATA/state (if $PLUGIN_DATA is non-empty)
+    3. ~/.local/state/secretary
+    """
+    sec_dir = os.environ.get("SECRETARY_STATE_DIR", "").strip()
+    if sec_dir:
+        return os.path.abspath(os.path.expanduser(sec_dir))
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        return os.path.abspath(os.path.join(os.path.expanduser(plugin_data), "state"))
+    return os.path.abspath(os.path.expanduser("~/.local/state/secretary"))
+
+
 def parse_iso_ts(value: str | None) -> float | None:
     """Parse an ISO-8601 timestamp string into epoch seconds, or None if invalid."""
     if not value or not isinstance(value, str):
