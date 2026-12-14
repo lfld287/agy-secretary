@@ -52,7 +52,7 @@ python3 -B <plugin_root>/scripts/secretaryctl.py mail inbox [--with ID] [--uncla
 python3 -B <plugin_root>/scripts/secretaryctl.py mail watch [--timeout N] [--poll-interval N]
 ```
 
-- `employee register` 默认不硬编码 `--mode auto`；需自动批准工具时按需传入 `--agy-arg --mode --agy-arg auto`。
+- `employee register` 默认通过 `-i` 引导语显式激活强制 `/swarm` 协调模式（无需额外 CLI 参数），且不硬编码 `--mode auto`；需自动批准工具时按需传入 `--agy-arg --mode --agy-arg auto`。
 - 收到 Hook 提示或 `mail watch` 唤醒后，必须先执行 `mail claim` 领取完整正文，再按目标验收；`mail inbox` 仅查历史，不重做旧任务。
 
 ## 记事与参考文档

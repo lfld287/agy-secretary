@@ -115,11 +115,21 @@ class TestCLI(unittest.TestCase):
 
         wt2 = self.desk / "worktrees" / "w2"
         wt2.mkdir(parents=True)
-        rc, res, _ = self._run("employee", "register", "--path", str(wt2), "--agy-arg", "--mode", "--agy-arg", "auto")
+        fake_home = self.base / "cli-home"
+        fake_home.mkdir()
+        rc, res, _ = self._run(
+            "employee", "register", "--path", str(wt2), "--agy-arg", "--mode", "--agy-arg", "auto",
+            env={"HOME": str(fake_home)},
+        )
         self.assertEqual(rc, 0, res)
         self.assertEqual(set(res["data"].keys()), {"id", "cwd", "argv"})
         self.assertIn("--mode", res["data"]["argv"])
         self.assertIn("auto", res["data"]["argv"])
+        self.assertEqual(res["data"]["argv"][-2], "-i")
+        prompt = res["data"]["argv"][-1]
+        self.assertIn("/swarm", prompt)
+        self.assertIn(json.dumps(str(fake_home / ".gemini/antigravity-cli/builtin/skills/native_swarm/SKILL.md")), prompt)
+        self.assertIn(json.dumps(str(fake_home / ".gemini/config/plugins/agy-fleet/rules/swarm-addon.md")), prompt)
 
         rc, res, _ = self._run("employee", "register", "--path", str(wt2), "--replace", res["data"]["id"])
         self.assertEqual(rc, 0)
@@ -188,6 +198,8 @@ class TestCLI(unittest.TestCase):
             ("record", "pr", "--key", "org/a#1", "--error", "e", "--state", "OPEN"),
             ("mail", "send", "--text-file", "-", "--grant-file", "-"),
             ("notes", "write", "--kind", "project", "--topic", "t", "--expected-revision", "0"),
+            ("employee", "register", "--path", str(self.desk / "worktrees" / "x"), "--swarm"),
+            ("employee", "register", "--path", str(self.desk / "worktrees" / "x"), "--no-swarm"),
         ):
             rc, res, _ = self._run(*cmd)
             self.assertEqual((rc, res["ok"]), (2, False), f"{cmd}: {res}")

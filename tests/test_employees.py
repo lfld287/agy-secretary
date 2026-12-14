@@ -75,8 +75,17 @@ class TestEmployees(unittest.TestCase):
         self.assertNotIn("auto", argv)
         self.assertEqual(argv[-2], "-i")
         prompt = argv[-1]
+        expected_home = Path.home()
+        expected_native_swarm = expected_home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "native_swarm" / "SKILL.md"
+        expected_swarm_addon = expected_home / ".gemini" / "config" / "plugins" / "agy-fleet" / "rules" / "swarm-addon.md"
         self.assertIn(json.dumps(str(PACKAGE / "skills/secretary/references/employee.md")), prompt)
+        self.assertIn(json.dumps(str(expected_native_swarm)), prompt)
+        self.assertIn(json.dumps(str(expected_swarm_addon)), prompt)
         self.assertIn(f"python3 -B {shlex.quote(str(PACKAGE / 'scripts/secretaryctl.py'))} mail claim", prompt)
+        self.assertIn("/swarm", prompt)
+        self.assertFalse(prompt.lstrip().startswith("/"))
+        self.assertIn("Swarm Coordinator", prompt)
+        self.assertIn("grant", prompt)
         self.assertNotIn("refs/heads/feat", prompt)
 
         expected_settings = json.dumps({"trustedWorkspaces": [os.path.realpath(str(self.wt))]}, separators=(",", ":"))
@@ -112,6 +121,22 @@ class TestEmployees(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
             with self.assertRaises(ValueError):
                 employees.register(self.root, str(self.wt), replace=emp_id)
+
+    def test_register_isolated_home_expands_swarm_paths_without_requiring_files(self):
+        fake_home = self.base / "isolated home"
+        fake_home.mkdir()
+        self.assertFalse((fake_home / ".gemini").exists())
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            res = employees.register(self.root, str(self.wt))
+        argv = res["argv"]
+        self.assertEqual(argv[-2], "-i")
+        prompt = argv[-1]
+        expected_native_swarm = fake_home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "native_swarm" / "SKILL.md"
+        expected_swarm_addon = fake_home / ".gemini" / "config" / "plugins" / "agy-fleet" / "rules" / "swarm-addon.md"
+        self.assertIn(json.dumps(str(expected_native_swarm)), prompt)
+        self.assertIn(json.dumps(str(expected_swarm_addon)), prompt)
+        self.assertIn("/swarm", prompt)
+        self.assertFalse(prompt.lstrip().startswith("/"))
 
     def test_settings_trusted_workspaces_injection_and_merge(self):
         real_wt = os.path.realpath(str(self.wt))

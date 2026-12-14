@@ -24,7 +24,7 @@ python3 -B <plugin_root>/scripts/secretaryctl.py init
 ## 日常工作流
 
 1. **只读查看工作台**：秘书调用 `view` 读取本地快照（不查外部），按需用 `notes list/read/write` 合并维护项目进展（`project`）、长期偏好（`user`）与待办跟进（`followup`）。
-2. **准备目录、派单并启动员工**：秘书在本台 `worktrees/` 下新建普通目录（用于未知目标版本的只读调查）或 `git worktree add --detach` 工作树，按 `employee register` → `mail send --to <ID> --text "..." [--grant "..."]` → `rex run --shell=none -- *argv` 顺序登记、发送初始任务信并启动 AGY 员工（默认不硬编码 `--mode auto`，需要时传 `--agy-arg --mode --agy-arg auto`）。
+2. **准备目录、派单并启动员工**：秘书在本台 `worktrees/` 下新建普通目录（用于未知目标版本的只读调查）或 `git worktree add --detach` 工作树，按 `employee register` → `mail send --to <ID> --text "..." [--grant "..."]` → `rex run --shell=none -- *argv` 顺序登记、发送初始任务信并启动 AGY 员工（员工默认由 `-i` 引导语显式进入强制 `/swarm` 协调模式，无需额外 CLI 参数；默认不硬编码 `--mode auto`，需要时传 `--agy-arg --mode --agy-arg auto`）。
 3. **领信执行与阻塞等信**：秘书派工后挂起一次性后台 `mail watch` 等待回信。员工启动后先 `mail claim` 领信，在当单 `grant` 范围内执行并 `mail send` 回报证据，随即挂起 `mail watch` 等下一封指令或退场通知。
 4. **验收、快照与回收**：秘书 `mail claim` 核验证据，按需用 `record project` / `record pr` 更新本地快照；获用户明确授权后执行 `employee retire --id <ID>` 并移除对应工作树。
 

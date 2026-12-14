@@ -124,6 +124,12 @@ class TestE2EContract(unittest.TestCase):
         self.assertEqual(json.loads(rex_out)["block_ids"], ["blk-e2e-1"])
         launched = json.loads(self.stub_out.read_text(encoding="utf-8"))
         self.assertNotIn("ANTIGRAVITY_CONVERSATION_ID", launched["env"])
+        self.assertEqual(launched["argv"][-2], "-i")
+        launched_prompt = launched["argv"][-1]
+        self.assertIn("/swarm", launched_prompt)
+        self.assertIn("native_swarm/SKILL.md", launched_prompt)
+        self.assertIn("swarm-addon.md", launched_prompt)
+        self.assertIn("mail claim", launched_prompt)
         emp_gen = launched["env"][layout.ENV_GENERATION]
         emp_env = {
             layout.ENV_ROOT: launched["env"][layout.ENV_ROOT], layout.ENV_ID: emp_id,
@@ -223,6 +229,14 @@ class TestE2EContract(unittest.TestCase):
         self.assertEqual(len(list((PACKAGE / "skills").rglob("SKILL.md"))), 1)
         emp_doc = (PACKAGE / "skills" / "secretary" / "references" / "employee.md").read_text(encoding="utf-8")
         self.assertFalse(emp_doc.lstrip().startswith("---"))
+        for marker in ("/swarm", "native_swarm/SKILL.md", "swarm-addon.md", "Swarm Coordinator", ".secretary/"):
+            self.assertIn(marker, emp_doc)
+        for doc_rel in (
+            "skills/secretary/references/rex-launch.md",
+            "skills/secretary/SKILL.md",
+            "README.md",
+        ):
+            self.assertIn("/swarm", (PACKAGE / doc_rel).read_text(encoding="utf-8"), doc_rel)
 
         targets = [PACKAGE / "hooks.json", PACKAGE / "plugin.json", PACKAGE / "README.md"]
         for folder in (PACKAGE / "scripts", PACKAGE / "skills"):

@@ -243,11 +243,25 @@ def _build_argv(canonical_root: str, worktree_path: str, emp_id: str, generation
     ctl_script = plugin_root / "scripts" / "secretaryctl.py"
     _require(employee_doc.is_file(), "Missing employee reference document")
     _require(ctl_script.is_file(), "Missing secretaryctl.py")
+    home = Path.home()
+    native_swarm_skill = (
+        home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "native_swarm" / "SKILL.md"
+    )
+    swarm_addon = (
+        home / ".gemini" / "config" / "plugins" / "agy-fleet" / "rules" / "swarm-addon.md"
+    )
     merged_agy_args = _merge_settings_args(worktree_path, extra_agy_args)
     prompt = (
-        f"Read {json.dumps(str(employee_doc))} for your employee role instructions, "
-        f"then immediately run `python3 -B {shlex.quote(str(ctl_script))} mail claim` "
-        "to claim your initial task."
+        "Explicitly enter /swarm coordinator mode (agy -i swallows a bare leading /swarm): "
+        f"first read {json.dumps(str(employee_doc))} for your employee mailbox and authorization protocol "
+        f"and {json.dumps(str(native_swarm_skill))} "
+        f"(also read {json.dumps(str(swarm_addon))} if it exists). "
+        f"Then immediately run `python3 -B {shlex.quote(str(ctl_script))} mail claim` "
+        "to claim your initial task. "
+        "Strictly act as a Swarm Coordinator using the `swarm` tool (`title`, `add`, etc.) to delegate "
+        "all technical investigation, code changes, testing, and verification to Swarm members; "
+        "never degrade into a single agent doing the work directly, and strictly obey the current "
+        "letter's top-level `grant` authorization boundary."
     )
     argv = ["/usr/bin/env"]
     for name in _UNSET_ENV:

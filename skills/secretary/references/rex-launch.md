@@ -13,7 +13,7 @@ git -C "$repo" worktree add --detach "$PWD/worktrees/app-42" "$sha"
 
 ## 2. 登记并用 Rex 启动 AGY 员工
 
-调用 `employee register` 仅登记地址并返回 `{id, cwd, argv}`，不会自动启动进程。默认不硬编码 `--mode auto`；若需员工自动批准工具，可按需追加 `--agy-arg --mode --agy-arg auto`。
+调用 `employee register` 仅登记地址并返回 `{id, cwd, argv}`，不会自动启动进程。生成的 `argv` 默认通过 `-i` 引导语显式激活强制 `/swarm` 协调模式（无需额外 CLI 参数），且默认不硬编码 `--mode auto`；若需员工自动批准工具，可按需追加 `--agy-arg --mode --agy-arg auto`。
 
 用下方 Python 片段在本桌根目录严格按 `employee register` → `mail send`（发送初始任务信）→ `rex run`（拉起员工会话）顺序完成派工（`$ctl` 为 `scripts/secretaryctl.py` 绝对路径），避免员工首轮立即 `mail claim` 早于 `mail send` 到达的竞态。该片段原样逐项透传 `argv`，**不打印 `generation` 或身份参数**，也不模拟键入：
 
