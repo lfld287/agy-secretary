@@ -3,26 +3,14 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 ./scripts/hook_dispatcher.py",
+        "command": "python3 -B ./scripts/hook_dispatcher.py",
         "timeout": 10
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "write_file|edit_file|run_command|swarm",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./scripts/hook_dispatcher.py",
-            "timeout": 10
-          }
-        ]
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ./scripts/hook_dispatcher.py",
+        "command": "python3 -B ./scripts/hook_dispatcher.py",
         "timeout": 10
       }
     ]

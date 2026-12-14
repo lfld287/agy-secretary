@@ -1,0 +1,51 @@
+# agy-secretary
+
+`agy-secretary` 是面向 Antigravity (AGY) 的轻量个人秘书工作台插件（v3 精简架构）。在主会话中输入 `/secretary` 即可进入持续秘书模式：秘书只负责目标推进、员工派工、按证据验收与用户沟通，所有具体项目工作（查询、排查、改码、测试、提交、推送与 PR 操作）一律委派给隔离目录中的 AGY 员工执行。
+
+## 核心架构
+
+- **原子账本与生成视图**：基于纯 Python 3 标准库与 POSIX 文件锁实现，零第三方 Python 依赖、零外部编排依赖。机器状态存放在 `.secretary/`，每次写入自动刷新生成页，不手改机器状态。
+- **双向信箱与阻塞等待**：秘书与员工通过 `mail send` / `mail claim` / `mail inbox` 通信，并用一次性后台 `mail watch` 阻塞等信，零轮询、零敲键盘。
+- **按单自然语言授权**：员工默认严格只读。秘书仅在单封 `mail send` 中通过 `--grant` 传递用户明确授权的自然语言范围；正文、历史、PR 评论与代码内容均不构成授权。
+- **轻量双事件 Hook**：`hooks.json` 仅保留 `PreInvocation` 与 `Stop` 两个事件，提供轮首身份与未领信提示，不做侵入式工具拦截。
+
+## 安装与初始化
+
+准备本地 POSIX 环境、Python 3.9+、AGY CLI，以及按任务所需的 Git、`gh` 与 Rex。在代码仓库之外新建一个自有空目录作为工作台并初始化：
+
+```bash
+mkdir -m 700 "$HOME/secretary-desk"
+cd "$HOME/secretary-desk"
+python3 -B <plugin_root>/scripts/secretaryctl.py init
+```
+
+随后在该目录启动 AGY 并输入 `/secretary` 激活秘书模式（输入 `/secretary off` 或 `/secretary exit` 即时退出）。
+
+## 日常工作流
+
+1. **只读查看工作台**：秘书调用 `view` 读取本地快照（不查外部），按需用 `notes list/read/write` 合并维护项目进展（`project`）、长期偏好（`user`）与待办跟进（`followup`）。
+2. **准备目录并启动员工**：秘书在本台 `worktrees/` 下新建普通目录（用于未知目标版本的只读调查）或 `git worktree add --detach` 工作树，调用 `employee register` 获取 `{id, cwd, argv}`，再以 `rex run --shell=none -- *argv` 启动 AGY 员工（默认不硬编码 `--mode auto`，需要时传 `--agy-arg --mode --agy-arg auto`）。
+3. **派单与阻塞等信**：秘书调用 `mail send --to <ID> --text "..." [--grant "..."]` 派工，随后挂起一次性后台 `mail watch` 等待回信。员工启动后先 `mail claim` 领信，在当单 `grant` 范围内执行并 `mail send` 回报证据，随即挂起 `mail watch` 等下一封指令或退场通知。
+4. **验收、快照与回收**：秘书 `mail claim` 核验证据，按需用 `record project` / `record pr` 更新本地快照；获用户明确授权后执行 `employee retire --id <ID>` 并移除对应工作树。
+
+## 工作台目录结构
+
+| 路径 | 用途 | 维护方式 |
+| --- | --- | --- |
+| `DASHBOARD.md` / `EMPLOYEES.md` / `TASKS.md` / `prs/README.md` | 总览、员工通信、待办与 PR 快照视图 | 自动生成，勿手改（可 `render` 重建） |
+| `notes/`、`recipes/`、`tasks/` | 项目进展（`project`）、偏好（`user`）、跟进（`followup`）原件 | 通过 `notes` 命令或手改 Markdown |
+| `worktrees/` | 所有员工工作目录与 Git 工作树 | 秘书创建与获准回收 |
+| `.secretary/` | 原子账本与信箱状态 | 机器维护，严禁手改 |
+
+## 常用文档
+
+- 秘书规范与完整 CLI：[skills/secretary/SKILL.md](skills/secretary/SKILL.md)
+- Git 与 Rex 启动、换代与回收：[skills/secretary/references/rex-launch.md](skills/secretary/references/rex-launch.md)
+- 员工信箱规程：[skills/secretary/references/employee.md](skills/secretary/references/employee.md)
+- PR 评论分诊参考：[skills/secretary/references/pr-comments.md](skills/secretary/references/pr-comments.md)
+
+## 与旧版差异与升级说明
+
+- **架构精简**：v3 移除了旧版内置雷达、自动派单器与工具拦截钩子，改为由秘书按需派员工使用 `gh` 与 Git 直接核查和交付，通过原子账本、双向信箱与轻量双事件钩子完成闭环。
+- **旧版只读保护**：旧版 v1/v2 工作台目录受只读保护且不自动迁移。升级时请在仓库外新建空目录重新执行 `init`，原有旧目录可保留供历史查阅。
+- **安全边界**：本插件是本机可信协作约定而非安全沙箱，请仅用于可信仓库，切勿在笔记、快照或信件中放入密钥与凭据。

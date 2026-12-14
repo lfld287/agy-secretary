@@ -1,0 +1,265 @@
+"""Tests for single-ledger bidirectional mailbox (scripts/letters.py)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+PACKAGE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE / "scripts"))
+import desk_ops
+import employees
+import layout
+import letters
+import notes
+import workbench as wb
+
+
+def _ledger_ino(root: str) -> int:
+    return (Path(root) / ".secretary" / "state" / "ledger.json").stat().st_ino
+
+
+class TestLetters(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.agy = self.base / "bin" / "agy"
+        self.agy.parent.mkdir()
+        self.agy.write_text("#!/bin/sh\nexit 0\n")
+        self.agy.chmod(0o700)
+        env = mock.patch.dict(os.environ, {"PATH": f"{self.agy.parent}:/usr/bin:/bin"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+        self.desk = self.base / "desk"
+        self.desk.mkdir()
+        self.root = str(self.desk)
+        wb.init(self.root)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+
+        self.wt = self.desk / "worktrees" / "worker-a"
+        self.wt.mkdir(parents=True)
+        self.emp_id = employees.register(self.root, str(self.wt))["id"]
+        self.emp_gen = wb.load(self.root)["trees"][self.emp_id]["generation"]
+        self.emp_cid = "emp-cid-1"
+        employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), self.emp_cid)
+        self.emp_env = {
+            layout.ENV_ROOT: self.root,
+            layout.ENV_ID: self.emp_id,
+            layout.ENV_GENERATION: self.emp_gen,
+            "ANTIGRAVITY_CONVERSATION_ID": self.emp_cid,
+        }
+        self.sec_env: dict[str, str] = {}
+
+    def test_detect_caller_env_all_or_nothing(self):
+        self.assertEqual(letters.detect_caller_env({}), {"role": "secretary"})
+        self.assertEqual(
+            letters.detect_caller_env(self.emp_env),
+            {"role": "employee", "root": self.root, "id": self.emp_id, "generation": self.emp_gen},
+        )
+        for bad in (
+            {layout.ENV_ROOT: self.root},
+            {layout.ENV_ROOT: self.root, layout.ENV_ID: self.emp_id},
+            {layout.ENV_ID: self.emp_id, layout.ENV_GENERATION: self.emp_gen},
+            {layout.ENV_ROOT: "", layout.ENV_ID: self.emp_id, layout.ENV_GENERATION: self.emp_gen},
+            {layout.ENV_ROOT: "relative/path", layout.ENV_ID: self.emp_id, layout.ENV_GENERATION: self.emp_gen},
+            {layout.ENV_ROOT: self.root, layout.ENV_ID: "bad", layout.ENV_GENERATION: self.emp_gen},
+            {layout.ENV_ROOT: self.root, layout.ENV_ID: self.emp_id, layout.ENV_GENERATION: "short"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                letters.detect_caller_env(bad)
+
+    def test_employee_and_secretary_session_verification(self):
+        # Unbound employee rejected.
+        wt2 = self.desk / "worktrees" / "worker-b"
+        wt2.mkdir()
+        emp2 = employees.register(self.root, str(wt2))["id"]
+        gen2 = wb.load(self.root)["trees"][emp2]["generation"]
+        env2 = {layout.ENV_ROOT: self.root, layout.ENV_ID: emp2, layout.ENV_GENERATION: gen2,
+                "ANTIGRAVITY_CONVERSATION_ID": "cid-2"}
+        with self.assertRaises(PermissionError):
+            letters.claim(self.root, env=env2, cwd=str(wt2))
+
+        # Mismatched CID (subagent), wrong cwd, wrong generation all rejected.
+        with self.assertRaises(PermissionError):
+            letters.claim(self.root, env=self.emp_env, cwd=str(self.wt), conversation_id="subagent-cid")
+        with self.assertRaises(PermissionError):
+            letters.claim(self.root, env=self.emp_env, cwd=str(wt2))
+        bad_gen_env = dict(self.emp_env, **{layout.ENV_GENERATION: "0" * 32})
+        with self.assertRaises(PermissionError):
+            letters.claim(self.root, env=bad_gen_env, cwd=str(self.wt))
+
+        # Superseded secretary session rejected.
+        employees.activate_secretary(self.root, "sec-active")
+        with self.assertRaises(PermissionError):
+            letters.send(self.root, to=self.emp_id, text="old sec", env=self.sec_env,
+                         cwd=self.root, conversation_id="sec-old")
+        # Active secretary succeeds.
+        receipt = letters.send(self.root, to=self.emp_id, text="active sec", env=self.sec_env,
+                               cwd=self.root, conversation_id="sec-active")
+        self.assertFalse(receipt["duplicate"])
+
+        # Superseded and deactivated secretary CIDs are blocked on all workbench/mail writes.
+        for cid in ("sec-old", "sec-active"):
+            if cid == "sec-active":
+                employees.deactivate_secretary(self.root, "sec-active")
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": cid}):
+                with self.assertRaises(PermissionError):
+                    notes.write(self.root, "project", "t", "body", "0")
+                with self.assertRaises(PermissionError):
+                    desk_ops.record(self.root, kind="project", id="p", path="/tmp")
+                with self.assertRaises(PermissionError):
+                    employees.retire(self.root, self.emp_id)
+                with self.assertRaises(PermissionError):
+                    letters.send(self.root, to=self.emp_id, text="blocked", cwd=self.root)
+
+        # Replaced directory inode invalidates employee access.
+        moved = self.desk / "worktrees" / "moved-a"
+        self.wt.rename(moved)
+        self.wt.mkdir()
+        with self.assertRaises(PermissionError):
+            letters.claim(self.root, env=self.emp_env, cwd=str(self.wt))
+
+    def test_grant_rules_isolation_and_secret_redaction(self):
+        secret_grant = "You may commit and push to feature branch."
+        receipt = letters.send(
+            self.root, to=self.emp_id, text="Implement fix", grant=secret_grant,
+            env=self.sec_env, cwd=self.root,
+        )
+        self.assertNotIn("grant", receipt)
+        self.assertNotIn("generation", receipt)
+        self.assertNotIn(secret_grant, json.dumps(receipt))
+        self.assertNotIn(self.emp_gen, json.dumps(receipt))
+
+        # Bad grant types/values rejected.
+        for bad_grant in (True, False, {"push": True}, ["push"], 1, "   ", "bad\0grant"):
+            with self.subTest(bad_grant=bad_grant), self.assertRaises(ValueError):
+                letters.send(self.root, to=self.emp_id, text="x", grant=bad_grant, env=self.sec_env, cwd=self.root)
+
+        # Employee cannot attach grant or message another employee.
+        with self.assertRaises(ValueError):
+            letters.send(self.root, text="report", grant="allow", env=self.emp_env, cwd=str(self.wt))
+        with self.assertRaises(ValueError):
+            letters.send(self.root, to=self.emp_id, text="self", env=self.emp_env, cwd=str(self.wt))
+
+        # wake returns zero body/grant.
+        w1 = letters.wake(self.root, env=self.emp_env, cwd=str(self.wt))
+        self.assertEqual(w1, {"wake": True, "count": 1})
+        ino_after_wake = _ledger_ino(self.root)
+
+        # Second wake is a no-op and preserves ledger inode.
+        w2 = letters.wake(self.root, env=self.emp_env, cwd=str(self.wt))
+        self.assertEqual(w2, {"wake": False, "count": 0})
+        self.assertEqual(_ledger_ino(self.root), ino_after_wake)
+
+        # inbox never exposes grant or generation and is read-only.
+        emp_hist = letters.inbox(self.root, env=self.emp_env, cwd=str(self.wt))
+        sec_hist = letters.inbox(self.root, with_actor=self.emp_id, env=self.sec_env, cwd=self.root)
+        for hist in (emp_hist, sec_hist):
+            dumped = json.dumps(hist)
+            self.assertNotIn(secret_grant, dumped)
+            self.assertNotIn(self.emp_gen, dumped)
+            self.assertNotIn("grant", hist["messages"][0])
+            self.assertNotIn("generation", hist["messages"][0])
+        self.assertEqual(_ledger_ino(self.root), ino_after_wake)
+
+        # claim delivers grant to employee (never generation) and claims once.
+        claimed = letters.claim(self.root, env=self.emp_env, cwd=str(self.wt))
+        self.assertEqual(len(claimed["messages"]), 1)
+        msg = claimed["messages"][0]
+        self.assertEqual(msg["grant"], secret_grant)
+        self.assertNotIn("generation", msg)
+        ino_after_claim = _ledger_ino(self.root)
+
+        # Empty claim does not rewrite ledger.
+        self.assertEqual(letters.claim(self.root, env=self.emp_env, cwd=str(self.wt)), {"messages": []})
+        self.assertEqual(_ledger_ino(self.root), ino_after_claim)
+
+    def test_idempotency_explicit_and_implicit_and_conflicts(self):
+        r1 = letters.send(
+            self.root, to=self.emp_id, text="task 1", grant="push ok", idempotency_key="k1",
+            env=self.sec_env, cwd=self.root,
+        )
+        ino1 = _ledger_ino(self.root)
+        r2 = letters.send(
+            self.root, to=self.emp_id, text="task 1", grant="push ok", idempotency_key="k1",
+            env=self.sec_env, cwd=self.root,
+        )
+        self.assertTrue(r2["duplicate"])
+        self.assertEqual((r2["id"], r2["seq"]), (r1["id"], r1["seq"]))
+        self.assertEqual(_ledger_ino(self.root), ino1)
+
+        # Conflict on changed text or omitted/changed grant.
+        with self.assertRaises(ValueError):
+            letters.send(self.root, to=self.emp_id, text="task 1 edited", grant="push ok",
+                         idempotency_key="k1", env=self.sec_env, cwd=self.root)
+        with self.assertRaises(ValueError):
+            letters.send(self.root, to=self.emp_id, text="task 1", grant=None,
+                         idempotency_key="k1", env=self.sec_env, cwd=self.root)
+
+        # Implicit dedup merges pending identical mail, then allows resend after claim.
+        a1 = letters.send(self.root, to=self.emp_id, text="ping", env=self.sec_env, cwd=self.root)
+        a2 = letters.send(self.root, to=self.emp_id, text="ping", env=self.sec_env, cwd=self.root)
+        self.assertTrue(a2["duplicate"])
+        self.assertEqual(a1["id"], a2["id"])
+        letters.claim(self.root, env=self.emp_env, cwd=str(self.wt))
+        a3 = letters.send(self.root, to=self.emp_id, text="ping", env=self.sec_env, cwd=self.root)
+        self.assertFalse(a3["duplicate"])
+        self.assertNotEqual(a3["id"], a1["id"])
+
+    def test_pre_retirement_report_remains_claimable_by_secretary(self):
+        letters.send(self.root, text="final status before retire", env=self.emp_env, cwd=str(self.wt))
+        employees.retire(self.root, self.emp_id)
+
+        # Retired employee can no longer send or claim.
+        with self.assertRaises(PermissionError):
+            letters.claim(self.root, env=self.emp_env, cwd=str(self.wt))
+
+        # Secretary still wakes and claims the pre-retirement report.
+        pending = letters.pending_messages(wb.load(self.root), "secretary")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(letters.wake(self.root, env=self.sec_env, cwd=self.root), {"wake": True, "count": 1})
+        claimed = letters.claim(self.root, env=self.sec_env, cwd=self.root)
+        self.assertEqual(len(claimed["messages"]), 1)
+        self.assertEqual(claimed["messages"][0]["text"], "final status before retire")
+        self.assertEqual(claimed["messages"][0]["sender"], self.emp_id)
+
+    def test_multiprocess_concurrent_claim_single_winner(self):
+        for i in range(3):
+            letters.send(self.root, to=self.emp_id, text=f"job-{i}", env=self.sec_env, cwd=self.root)
+
+        worker_code = (
+            "import json, sys; "
+            f"sys.path.insert(0, {json.dumps(str(PACKAGE / 'scripts'))}); "
+            "import letters; "
+            f"res = letters.claim({json.dumps(self.root)}, cwd={json.dumps(str(self.wt))}); "
+            "print(json.dumps(res))"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-B", "-c", worker_code],
+                env=dict(os.environ, **self.emp_env),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(6)
+        ]
+        results = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, err)
+            results.append(json.loads(out)["messages"])
+
+        winners = [msgs for msgs in results if msgs]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual([m["text"] for m in winners[0]], ["job-0", "job-1", "job-2"])
+
+
+if __name__ == "__main__":
+    unittest.main()

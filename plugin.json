@@ -1,5 +1,5 @@
 {
   "name": "agy-secretary",
   "version": "0.1.0",
-  "description": "Personal AI chief-of-staff workbench for tasks, reminders, Rex employees with bidirectional agy<->agy mailbox, Git worktrees, and external radar."
+  "description": "Lightweight personal AI secretary workbench for AGY: atomic ledger and views, bidirectional mailbox with blocking watch, employee registration, and lightweight AGY hooks."
 }

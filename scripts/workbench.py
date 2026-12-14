@@ -1,1220 +1,461 @@
+"""Private secretary workbench storage (v3). Only explicit init can create a ledger."""
 from __future__ import annotations
 
-import errno
+from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager, suppress
+import fcntl
+import json
+import math
 import os
-import shutil
-import tempfile
-from dataclasses import dataclass
-from typing import Any
+import re
+import secrets
+import stat
+import sys
+from typing import Any, Callable
 
-try:
-    from state_store import (
-        atomic_write_json,
-        load_json_safe,
-        parse_iso_ts,
-        resolve_default_state_dir,
-        update_state_locked,
-        utc_now_iso,
-    )
-except ImportError:  # pragma: no cover
-    from .state_store import (
-        atomic_write_json,
-        load_json_safe,
-        parse_iso_ts,
-        resolve_default_state_dir,
-        update_state_locked,
-        utc_now_iso,
-    )
-
-SECRETARY_DIR = ".secretary"
-WORKBENCH_CONFIG = "workbench.json"
-LEDGER_FILE = "ledger.json"
-RADAR_CACHE_FILE = "radar_cache.json"
-PR_COMMENTS_FILE = "pr_comments.json"
-LOCK_FILE = ".lock"
-RENDERED_VIEWS = ("DASHBOARD.md", "TASKS.md", "EMPLOYEES.md")
-
-WORKBENCH_SUBDIRS = ("inbox", "notes", "recipes", "archive", SECRETARY_DIR)
-
-ITEM_KIND_PREFIX = {
-    "todo": "T",
-    "reminder": "R",
-    "followup": "F",
-    "decision": "D",
-}
-ITEM_TERMINAL_STATUSES = frozenset({"done", "canceled"})
-ITEM_ACTIVE_STATUSES = frozenset({"open", "snoozed"})
-ITEM_PRIORITIES = ("urgent", "normal", "low")
-_PRIORITY_RANK = {p: idx for idx, p in enumerate(ITEM_PRIORITIES)}
-
-EMPLOYEE_TERMINAL_STATUSES = frozenset({"done", "canceled"})
-EMPLOYEE_ACTIVE_STATUSES = frozenset(
-    {"planned", "dispatched", "working", "waiting_review", "needs_human"}
-)
-
-_UNSET = object()
+from layout import ENV_GENERATION, ENV_ID, ENV_ROOT, FIXED_DIRS, PR_INDEX, SCHEMA_VERSION
 
 
-class WorkbenchValidationError(ValueError):
-    """Raised when a directory fails D1 workbench validation."""
-
-    def __init__(self, message: str, code: str, details: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.details = details or {}
-
-
-@dataclass(frozen=True)
-class WorkbenchContext:
-    """Resolved workbench and state-directory context for a command or hook."""
-
-    root: str | None
-    has_workbench: bool
-    state_dir: str
-    cwd: str
+_CONFIG = "workbench.json"
+_LEDGER = "ledger.json"
+_STALE = "views.stale"
+_WATCHERS = "watchers"
+_MAPS = {"projects": dict, "prs": dict, "trees": dict, "messages": dict}
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
-def resolve_workbench(
-    workbench_arg: str | None = None, cwd: str | None = None
-) -> WorkbenchContext:
-    """Resolve whether target has an initialized workbench without triggering D1 or creating files."""
-    raw_target = workbench_arg if workbench_arg else (cwd or os.getcwd())
-    target = os.path.abspath(os.path.expanduser(str(raw_target)))
-    cfg_path = os.path.join(target, SECRETARY_DIR, WORKBENCH_CONFIG)
-    if os.path.isfile(cfg_path):
-        return WorkbenchContext(
-            root=target,
-            has_workbench=True,
-            state_dir=os.path.join(target, SECRETARY_DIR),
-            cwd=target,
-        )
-    return WorkbenchContext(
-        root=None,
-        has_workbench=False,
-        state_dir=resolve_default_state_dir(),
-        cwd=target,
-    )
+class _Legacy(ValueError):
+    """A recognized pre-v3 config; never inspect or modify its state."""
 
 
-def require_workbench(ctx: WorkbenchContext) -> str:
-    """Return initialized workbench root or raise WorkbenchValidationError."""
-    if ctx.has_workbench and ctx.root:
-        return ctx.root
-    raise WorkbenchValidationError(
-        f"No initialized secretary workbench at {ctx.cwd}",
-        code="workbench_not_initialized",
-        details={"cwd": ctx.cwd, "stateDir": ctx.state_dir},
-    )
+class _SessionDenied(PermissionError):
+    """Secretary session mismatch; propagates past _directory's OSError handler."""
 
 
-def default_workbench_config() -> dict[str, Any]:
-    """Return the default workbench.json configuration (schemaVersion 2)."""
-    return {
-        "schemaVersion": 2,
-        "capabilities": {
-            "rex": True,
-            "github": True,
-            "linear": True,
-            "prComments": True,
-            "mailbox": True,
-        },
-        "rex": {
-            "defaultSession": None,
-            "fallbackWakeOnIdle": False,
-            "agyArgs": [],
-        },
-        "git": {
-            "repoRoots": [],
-            "repos": [],
-            "worktreeBaseDir": None,
-        },
-        "cooldowns": {
-            "urgentReminderMinutes": 60,
-        },
-        "archiveAfterDays": 14,
-        "linear": {
-            "team": None,
-            "project": None,
-            "limit": 20,
-        },
-    }
+def check_secretary_session(state: Mapping[str, Any], conversation_id: str | None = None) -> None:
+    """Require an active matching secretarySession when an AGY conversation id is present."""
+    cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") if conversation_id is None else conversation_id
+    if not isinstance(cid, str) or not cid.strip():
+        return
+    session = state.get("secretarySession")
+    if not isinstance(session, dict) or session.get("conversationId") != cid:
+        raise _SessionDenied("Secretary session is inactive or superseded by another conversation")
 
 
-_VALID_CAPABILITIES = frozenset({"rex", "github", "linear", "prComments", "mailbox"})
+def check_env_is_employee(env: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if env is None else env
+    return any(name in source for name in (ENV_ROOT, ENV_ID, ENV_GENERATION))
 
 
-def _canonical_path(path: str) -> str:
-    return os.path.realpath(os.path.abspath(os.path.expanduser(str(path).strip())))
+def is_tree_registered(tree: Any) -> bool:
+    return isinstance(tree, dict) and tree.get("status") == "registered"
 
 
-def _dedupe_canonical_paths(paths: list[str]) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for raw in paths:
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        canon = _canonical_path(raw)
-        if canon not in seen:
-            seen.add(canon)
-            result.append(canon)
-    return result
+def is_message_deliverable(msg: Any) -> bool:
+    return isinstance(msg, dict) and msg.get("claimedAt") is None and msg.get("returnedAt") is None
 
 
-def _coerce_path_list(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value] if value.strip() else []
-    return [str(v) for v in value if isinstance(v, str) and v.strip()]
+def _validate_secretary_session(session: Any) -> None:
+    if session is None:
+        return
+    if not isinstance(session, dict) or set(session) != {"conversationId", "generation", "activatedAt"}:
+        raise ValueError("Invalid secretarySession")
+    cid, gen, ts = session["conversationId"], session["generation"], session["activatedAt"]
+    if not isinstance(cid, str) or not cid.strip() or "\0" in cid:
+        raise ValueError("Invalid secretarySession.conversationId")
+    if not isinstance(gen, str) or _HEX32.fullmatch(gen) is None:
+        raise ValueError("Invalid secretarySession.generation")
+    if type(ts) not in (int, float) or not math.isfinite(ts):
+        raise ValueError("Invalid secretarySession.activatedAt")
 
 
-def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
-    """Normalize a workbench.json dict (v1 or v2) in memory without dropping custom fields."""
-    defaults = default_workbench_config()
-    if not isinstance(raw, dict):
-        return defaults
-
-    cfg: dict[str, Any] = dict(raw)
-    cfg.setdefault("schemaVersion", defaults["schemaVersion"])
-
-    raw_caps = raw.get("capabilities")
-    caps: dict[str, Any] = dict(defaults["capabilities"])
-    if isinstance(raw_caps, dict):
-        for k, v in raw_caps.items():
-            caps[k] = v
-        if "rex" not in raw_caps and "orca" in raw_caps:
-            caps["rex"] = bool(raw_caps["orca"])
-        elif "rex" in raw_caps:
-            caps["rex"] = bool(raw_caps["rex"])
-        for k in ("github", "linear", "prComments", "mailbox"):
-            if k in raw_caps:
-                caps[k] = bool(raw_caps[k])
-    cfg["capabilities"] = caps
-
-    raw_rex = raw.get("rex")
-    rex_cfg: dict[str, Any] = dict(defaults["rex"])
-    if isinstance(raw_rex, dict):
-        rex_cfg.update(raw_rex)
-        if rex_cfg.get("defaultSession") == "":
-            rex_cfg["defaultSession"] = None
-        rex_cfg["fallbackWakeOnIdle"] = bool(rex_cfg.get("fallbackWakeOnIdle", False))
-        agy_args = rex_cfg.get("agyArgs")
-        rex_cfg["agyArgs"] = [str(a) for a in agy_args] if isinstance(agy_args, list) else []
-    cfg["rex"] = rex_cfg
-
-    raw_git = raw.get("git")
-    git_cfg: dict[str, Any] = dict(defaults["git"])
-    if isinstance(raw_git, dict):
-        git_cfg.update(raw_git)
-        raw_roots = git_cfg.get("repoRoots")
-        git_cfg["repoRoots"] = [str(p) for p in raw_roots] if isinstance(raw_roots, list) else []
-        raw_repos = git_cfg.get("repos")
-        git_cfg["repos"] = [str(p) for p in raw_repos] if isinstance(raw_repos, list) else []
-        if git_cfg.get("worktreeBaseDir") == "":
-            git_cfg["worktreeBaseDir"] = None
-    cfg["git"] = git_cfg
-
-    raw_cooldowns = raw.get("cooldowns")
-    cooldowns: dict[str, Any] = dict(defaults["cooldowns"])
-    if isinstance(raw_cooldowns, dict):
-        cooldowns.update(raw_cooldowns)
-    cfg["cooldowns"] = cooldowns
-
-    if "archiveAfterDays" not in cfg:
-        cfg["archiveAfterDays"] = defaults["archiveAfterDays"]
-
-    raw_linear = raw.get("linear")
-    linear_cfg: dict[str, Any] = dict(defaults["linear"])
-    if isinstance(raw_linear, dict):
-        linear_cfg.update(raw_linear)
-    cfg["linear"] = linear_cfg
-
-    return cfg
+def _validate_watcher_identity(actor: str, generation: str) -> str:
+    if not isinstance(actor, str) or (actor != "secretary" and _HEX64.fullmatch(actor) is None):
+        raise ValueError("Expected actor 'secretary' or a 64-char lowercase hex employee id")
+    if not isinstance(generation, str) or _HEX32.fullmatch(generation) is None:
+        raise ValueError("Expected a 32-char lowercase hex generation")
+    return f"{actor}-{generation}.lock"
 
 
-def load_workbench_config(root: str) -> dict[str, Any]:
-    """Load and normalize .secretary/workbench.json with smooth v1 compatibility."""
-    raw, _ = load_json_safe(
-        _sec_path(root, WORKBENCH_CONFIG), default_workbench_config
-    )
-    return _normalize_workbench_config(raw)
+def _absolute(path: str) -> str:
+    if not isinstance(path, str) or not os.path.isabs(path) or "\0" in path:
+        raise ValueError("Expected an absolute path")
+    return path
 
+def _component(name: str) -> None:
+    if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\0" in name:
+        raise ValueError("Expected a single path component")
 
-def _default_ledger() -> dict[str, Any]:
-    return {
-        "schemaVersion": 1,
-        "items": [],
-        "employees": [],
-        "nextIds": {"T": 1, "R": 1, "F": 1, "D": 1, "E": 1},
-        "lastTidyAt": None,
-    }
-
-
-def _sec_path(root: str, filename: str) -> str:
-    return os.path.join(os.path.abspath(root), SECRETARY_DIR, filename)
-
-
-def _lock_path(root: str) -> str:
-    return _sec_path(root, LOCK_FILE)
-
-
-def _atomic_write_text(path: str, content: str) -> None:
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path: str | None = None
+def _exists(parent: int, name: str) -> bool:
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=parent,
-            prefix=".view.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = tmp.name
-            tmp.write(content)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp_path, abs_path)
-        tmp_path = None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-
-
-def _find_enclosing_git(start_dir: str) -> str | None:
-    cur = start_dir
-    while True:
-        git_path = os.path.join(cur, ".git")
-        if os.path.exists(git_path):
-            return git_path
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return None
-        cur = parent
-
-
-def _is_within_dir(target_real: str, base_real: str) -> bool:
-    try:
-        return os.path.commonpath([target_real, base_real]) == base_real
-    except ValueError:
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
         return False
 
-
-def validate_workbench_dir(cwd: str, allow_force: bool = False) -> dict[str, Any]:
-    """D1 guard: allow empty dirs or existing workbenches; reject business .git repos unless forced."""
-    root = os.path.abspath(os.path.expanduser(str(cwd)))
-    if os.path.exists(root) and not os.path.isdir(root):
-        return {
-            "ok": False,
-            "code": "not_a_directory",
-            "root": root,
-            "reason": f"Path exists and is not a directory: {root}",
-        }
-
-    cfg_path = os.path.join(root, SECRETARY_DIR, WORKBENCH_CONFIG)
-    if os.path.isfile(cfg_path):
-        return {
-            "ok": True,
-            "code": "existing_workbench",
-            "root": root,
-            "reason": "Existing secretary workbench detected",
-        }
-
-    enclosing_git = _find_enclosing_git(root)
-    if enclosing_git is None:
-        real_root = os.path.realpath(root)
-        if real_root != root:
-            enclosing_git = _find_enclosing_git(real_root)
-    if enclosing_git is not None:
-        if allow_force:
-            return {
-                "ok": True,
-                "code": "forced_git_repo",
-                "root": root,
-                "reason": "Git repository allowed via allow_force=True",
-            }
-        return {
-            "ok": False,
-            "code": "business_repo_rejected",
-            "root": root,
-            "reason": (
-                f"Detected .git ({enclosing_git}) without .secretary/workbench.json; "
-                "refusing to initialize workbench inside a business repository"
-            ),
-        }
-
-    if not os.path.exists(root):
-        return {
-            "ok": True,
-            "code": "new_dir",
-            "root": root,
-            "reason": "New dedicated workbench directory",
-        }
-
-    entries = [name for name in os.listdir(root) if name != ".DS_Store"]
-    if not entries:
-        return {
-            "ok": True,
-            "code": "empty_dir",
-            "root": root,
-            "reason": "Empty directory",
-        }
-
-    if allow_force:
-        return {
-            "ok": True,
-            "code": "forced_non_empty",
-            "root": root,
-            "reason": "Non-empty directory allowed via allow_force=True",
-        }
-    return {
-        "ok": False,
-        "code": "non_empty_dir_rejected",
-        "root": root,
-        "reason": "Directory is not empty and does not contain .secretary/workbench.json",
-    }
+def _private(info: os.stat_result, mode: int) -> None:
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
+        raise ValueError(f"Expected owned private workbench data (mode {mode:o})")
 
 
-def init_workbench(root: str, allow_force: bool = False) -> dict[str, Any]:
-    """Validate and initialize workbench directories, config, and ledger."""
-    check = validate_workbench_dir(root, allow_force=allow_force)
-    if not check["ok"]:
-        raise WorkbenchValidationError(check["reason"], code=check["code"], details=check)
-
-    abs_root = check["root"]
-    for sub in WORKBENCH_SUBDIRS:
-        os.makedirs(os.path.join(abs_root, sub), exist_ok=True)
-
-    warnings: list[str] = []
-    cfg_path = _sec_path(abs_root, WORKBENCH_CONFIG)
-    if not os.path.exists(cfg_path):
-        atomic_write_json(cfg_path, default_workbench_config())
-
-    ledger_path = _sec_path(abs_root, LEDGER_FILE)
-    _, ledger_warns = update_state_locked(
-        ledger_path, _lock_path(abs_root), _default_ledger, lambda s: s
-    )
-    warnings.extend(ledger_warns)
-
-    return {
-        "ok": True,
-        "root": abs_root,
-        "validation": check,
-        "views": [],
-        "warnings": warnings,
-    }
-
-
-def _allocate_id(ledger: dict[str, Any], prefix: str, existing_ids: set[str]) -> str:
-    next_ids = ledger.setdefault("nextIds", {"T": 1, "R": 1, "F": 1, "D": 1, "E": 1})
-    seq = int(next_ids.get(prefix, 1))
-    while f"{prefix}-{seq:03d}" in existing_ids:
-        seq += 1
-    next_ids[prefix] = seq + 1
-    return f"{prefix}-{seq:03d}"
-
-
-def add_item(
-    root: str,
-    kind: str,
-    title: str,
-    detail: str = "",
-    status: str = "open",
-    priority: str = "normal",
-    due_at: str | None = None,
-    snooze_until: str | None = None,
-    tags: list[str] | None = None,
-    links: list[str] | None = None,
-    item_id: str | None = None,
-    now_iso: str | None = None,
-) -> dict[str, Any]:
-    """Add a new todo/reminder/followup/decision item to ledger.json under lock."""
-    if kind not in ITEM_KIND_PREFIX:
-        raise ValueError(f"Unsupported item kind: {kind!r}")
-    if status not in ITEM_ACTIVE_STATUSES | ITEM_TERMINAL_STATUSES:
-        raise ValueError(f"Unsupported item status: {status!r}")
-    if priority not in ITEM_PRIORITIES:
-        raise ValueError(f"Unsupported item priority: {priority!r}")
-
-    ts = now_iso or utc_now_iso()
-    prefix = ITEM_KIND_PREFIX[kind]
-    created_box: list[dict[str, Any]] = []
-
-    def _mutate(ledger: dict[str, Any]) -> None:
-        items: list[dict[str, Any]] = ledger.setdefault("items", [])
-        existing_ids = {str(it.get("id")) for it in items}
-        resolved_id = item_id or _allocate_id(ledger, prefix, existing_ids)
-        if resolved_id in existing_ids:
-            raise ValueError(f"Item ID already exists: {resolved_id}")
-        rec: dict[str, Any] = {
-            "id": resolved_id,
-            "kind": kind,
-            "title": title,
-            "detail": detail,
-            "status": status,
-            "priority": priority,
-            "dueAt": due_at,
-            "snoozeUntil": snooze_until,
-            "tags": list(tags or []),
-            "links": list(links or []),
-            "createdAt": ts,
-            "updatedAt": ts,
-            "closedAt": ts if status in ITEM_TERMINAL_STATUSES else None,
-        }
-        items.append(rec)
-        created_box.append(dict(rec))
-
-    update_state_locked(
-        _sec_path(root, LEDGER_FILE), _lock_path(root), _default_ledger, _mutate
-    )
-    return created_box[0]
-
-
-def update_item(
-    root: str,
-    item_id: str,
-    *,
-    title: Any = _UNSET,
-    detail: Any = _UNSET,
-    status: Any = _UNSET,
-    priority: Any = _UNSET,
-    due_at: Any = _UNSET,
-    snooze_until: Any = _UNSET,
-    tags: Any = _UNSET,
-    links: Any = _UNSET,
-    force_reopen: bool = False,
-    now_iso: str | None = None,
-) -> dict[str, Any]:
-    """Update an existing ledger item under lock with terminal-state-wins merge."""
-    if status is not _UNSET and status not in ITEM_ACTIVE_STATUSES | ITEM_TERMINAL_STATUSES:
-        raise ValueError(f"Unsupported item status: {status!r}")
-    if priority is not _UNSET and priority not in ITEM_PRIORITIES:
-        raise ValueError(f"Unsupported item priority: {priority!r}")
-
-    ts = now_iso or utc_now_iso()
-    updated_box: list[dict[str, Any]] = []
-
-    def _mutate(ledger: dict[str, Any]) -> None:
-        items: list[dict[str, Any]] = ledger.setdefault("items", [])
-        target = next((it for it in items if it.get("id") == item_id), None)
-        if target is None:
-            raise KeyError(f"Item not found: {item_id}")
-
-        if title is not _UNSET:
-            target["title"] = title
-        if detail is not _UNSET:
-            target["detail"] = detail
-        if priority is not _UNSET:
-            target["priority"] = priority
-        if due_at is not _UNSET:
-            target["dueAt"] = due_at
-        if snooze_until is not _UNSET:
-            target["snoozeUntil"] = snooze_until
-        if tags is not _UNSET:
-            target["tags"] = list(tags or [])
-        if links is not _UNSET:
-            target["links"] = list(links or [])
-
-        if status is not _UNSET:
-            prev_status = target.get("status")
-            is_prev_terminal = prev_status in ITEM_TERMINAL_STATUSES
-            is_next_terminal = status in ITEM_TERMINAL_STATUSES
-            if is_prev_terminal and not is_next_terminal and not force_reopen:
-                pass
-            else:
-                target["status"] = status
-                if is_next_terminal:
-                    target["closedAt"] = target.get("closedAt") or ts
-                else:
-                    target["closedAt"] = None
-
-        target["updatedAt"] = ts
-        updated_box.append(dict(target))
-
-    update_state_locked(
-        _sec_path(root, LEDGER_FILE), _lock_path(root), _default_ledger, _mutate
-    )
-    return updated_box[0]
-
-
-def list_items(
-    root: str,
-    *,
-    kind: str | None = None,
-    status: str | None = None,
-    include_closed: bool = True,
-) -> list[dict[str, Any]]:
-    """List items from ledger.json with optional kind/status filters."""
-    ledger, _ = load_json_safe(_sec_path(root, LEDGER_FILE), _default_ledger)
-    result: list[dict[str, Any]] = []
-    for it in ledger.get("items") or []:
-        if kind is not None and it.get("kind") != kind:
-            continue
-        if status is not None and it.get("status") != status:
-            continue
-        if not include_closed and it.get("status") in ITEM_TERMINAL_STATUSES:
-            continue
-        result.append(it)
-    return result
-
-
-def upsert_employee(
-    root: str,
-    *,
-    emp_id: str | None = None,
-    title: str | None = None,
-    agent: str | None = None,
-    repo: str | None = None,
-    worktree_id: str | None = None,
-    worktree_path: str | None = None,
-    branch: str | None = None,
-    orca_address: str | None = None,
-    rex_block_id: str | None = None,
-    rex_session: str | None = None,
-    rex_window_id: str | None = None,
-    mail_address: str | None = None,
-    mail_generation: str | None = None,
-    conversation_id: str | None = None,
-    status: str | None = None,
-    brief_summary: str | None = None,
-    last_progress: str | None = None,
-    last_checked_at: str | None = None,
-    links: list[str] | None = None,
-    force_reopen: bool = False,
-    create_new: bool = False,
-    now_iso: str | None = None,
-) -> dict[str, Any]:
-    """Create or update an EmployeeAssignment under lock with terminal-state-wins merge."""
-    valid_statuses = EMPLOYEE_ACTIVE_STATUSES | EMPLOYEE_TERMINAL_STATUSES
-    if status is not None and status not in valid_statuses:
-        raise ValueError(f"Unsupported employee status: {status!r}")
-
-    ts = now_iso or utc_now_iso()
-    result_box: list[dict[str, Any]] = []
-
-    def _mutate(ledger: dict[str, Any]) -> None:
-        employees: list[dict[str, Any]] = ledger.setdefault("employees", [])
-        existing: dict[str, Any] | None = None
-        if emp_id:
-            existing = next((e for e in employees if e.get("id") == emp_id), None)
-        elif not create_new:
-            match_keys = (
-                ("mailAddress", mail_address),
-                ("rexBlockId", rex_block_id),
-                ("worktreePath", worktree_path),
-                ("worktreeId", worktree_id),
-                ("orcaAddress", orca_address),
-            )
-            for field_name, field_val in match_keys:
-                if field_val:
-                    existing = next(
-                        (
-                            e
-                            for e in employees
-                            if e.get(field_name) == field_val
-                            and e.get("status") not in EMPLOYEE_TERMINAL_STATUSES
-                        ),
-                        None,
-                    )
-                    if existing is not None:
-                        break
-
-        if existing is None:
-            existing_ids = {str(e.get("id")) for e in employees}
-            resolved_id = emp_id or _allocate_id(ledger, "E", existing_ids)
-            rec: dict[str, Any] = {
-                "id": resolved_id,
-                "title": title or resolved_id,
-                "agent": agent or "",
-                "repo": repo or "",
-                "worktreeId": worktree_id,
-                "worktreePath": worktree_path,
-                "branch": branch,
-                "orcaAddress": orca_address,
-                "rexBlockId": rex_block_id,
-                "rexSession": rex_session,
-                "rexWindowId": rex_window_id,
-                "mailAddress": mail_address,
-                "mailGeneration": mail_generation,
-                "conversationId": conversation_id,
-                "status": status or "planned",
-                "briefSummary": brief_summary or "",
-                "lastProgress": last_progress or "",
-                "lastCheckedAt": last_checked_at or ts,
-                "links": list(links or []),
-                "createdAt": ts,
-                "updatedAt": ts,
-            }
-            employees.append(rec)
-            result_box.append(dict(rec))
-            return
-
-        updates = {
-            "title": title,
-            "agent": agent,
-            "repo": repo,
-            "worktreeId": worktree_id,
-            "worktreePath": worktree_path,
-            "branch": branch,
-            "orcaAddress": orca_address,
-            "rexBlockId": rex_block_id,
-            "rexSession": rex_session,
-            "rexWindowId": rex_window_id,
-            "mailAddress": mail_address,
-            "mailGeneration": mail_generation,
-            "conversationId": conversation_id,
-            "briefSummary": brief_summary,
-            "lastProgress": last_progress,
-            "lastCheckedAt": last_checked_at,
-        }
-        for key, val in updates.items():
-            if val is not None:
-                existing[key] = val
-        if links is not None:
-            existing["links"] = list(links)
-        if status is not None:
-            prev_status = existing.get("status")
-            is_prev_terminal = prev_status in EMPLOYEE_TERMINAL_STATUSES
-            is_next_terminal = status in EMPLOYEE_TERMINAL_STATUSES
-            if not (is_prev_terminal and not is_next_terminal and not force_reopen):
-                existing["status"] = status
-        existing["updatedAt"] = ts
-        result_box.append(dict(existing))
-
-    update_state_locked(
-        _sec_path(root, LEDGER_FILE), _lock_path(root), _default_ledger, _mutate
-    )
-    return result_box[0]
-
-
-def list_employees(
-    root: str,
-    *,
-    status: str | None = None,
-    include_closed: bool = True,
-) -> list[dict[str, Any]]:
-    """List employee assignments from ledger.json."""
-    ledger, _ = load_json_safe(_sec_path(root, LEDGER_FILE), _default_ledger)
-    result: list[dict[str, Any]] = []
-    for emp in ledger.get("employees") or []:
-        if status is not None and emp.get("status") != status:
-            continue
-        if not include_closed and emp.get("status") in EMPLOYEE_TERMINAL_STATUSES:
-            continue
-        result.append(emp)
-    return result
-
-
-def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-    for key, val in patch.items():
-        if isinstance(val, dict) and isinstance(base.get(key), dict):
-            _deep_merge(base[key], val)
-        else:
-            base[key] = val
-    return base
-
-
-def update_workbench_config(
-    root: str,
-    patch: dict[str, Any] | None = None,
-    *,
-    capabilities: dict[str, bool] | None = None,
-    rex_session: Any = _UNSET,
-    rex_fallback_wake: bool | None = None,
-    agy_args: list[str] | None = None,
-    add_repo_root: str | list[str] | tuple[str, ...] | None = None,
-    remove_repo_root: str | list[str] | tuple[str, ...] | None = None,
-    add_repo: str | list[str] | tuple[str, ...] | None = None,
-    remove_repo: str | list[str] | tuple[str, ...] | None = None,
-    worktree_base_dir: Any = _UNSET,
-) -> dict[str, Any]:
-    """Update .secretary/workbench.json under lock, upgrading schemaVersion to 2."""
-    warnings: list[str] = []
-
-    def _apply_capabilities(target_caps: dict[str, Any], incoming: dict[str, Any]) -> None:
-        for key in incoming:
-            if key != "orca" and key not in _VALID_CAPABILITIES:
-                raise ValueError(f"Unsupported capability: {key!r}")
-        if "orca" in incoming:
-            warn_msg = "Capability 'orca' is a deprecated alias for 'rex'; mapped to 'capabilities.rex'."
-            if warn_msg not in warnings:
-                warnings.append(warn_msg)
-            if "rex" not in incoming:
-                target_caps["rex"] = bool(incoming["orca"])
-        for key, val in incoming.items():
-            if key == "orca":
-                continue
-            target_caps[key] = bool(val)
-
-    def _mutate(c: dict[str, Any]) -> None:
-        normalized = _normalize_workbench_config(c)
-        c.clear()
-        c.update(normalized)
-
-        if patch:
-            patch_copy = {k: v for k, v in patch.items() if k != "capabilities"}
-            if patch_copy:
-                _deep_merge(c, patch_copy)
-            patch_caps = patch.get("capabilities")
-            if isinstance(patch_caps, dict):
-                _apply_capabilities(c["capabilities"], patch_caps)
-
-        if capabilities is not None:
-            _apply_capabilities(c["capabilities"], capabilities)
-
-        rex_cfg = c.setdefault("rex", dict(default_workbench_config()["rex"]))
-        if rex_session is not _UNSET:
-            if rex_session is None or (isinstance(rex_session, str) and not rex_session.strip()):
-                rex_cfg["defaultSession"] = None
-            else:
-                rex_cfg["defaultSession"] = str(rex_session).strip()
-        if rex_fallback_wake is not None:
-            rex_cfg["fallbackWakeOnIdle"] = bool(rex_fallback_wake)
-        if agy_args is not None:
-            rex_cfg["agyArgs"] = [str(a) for a in agy_args]
-
-        git_cfg = c.setdefault("git", dict(default_workbench_config()["git"]))
-        roots = _dedupe_canonical_paths(
-            git_cfg.get("repoRoots") if isinstance(git_cfg.get("repoRoots"), list) else []
-        )
-        add_roots = _coerce_path_list(add_repo_root)
-        if add_roots:
-            roots = _dedupe_canonical_paths(roots + add_roots)
-        rem_roots = {_canonical_path(p) for p in _coerce_path_list(remove_repo_root)}
-        if rem_roots:
-            roots = [p for p in roots if p not in rem_roots]
-        git_cfg["repoRoots"] = roots
-
-        repos = _dedupe_canonical_paths(
-            git_cfg.get("repos") if isinstance(git_cfg.get("repos"), list) else []
-        )
-        add_repos = _coerce_path_list(add_repo)
-        if add_repos:
-            repos = _dedupe_canonical_paths(repos + add_repos)
-        rem_repos = {_canonical_path(p) for p in _coerce_path_list(remove_repo)}
-        if rem_repos:
-            repos = [p for p in repos if p not in rem_repos]
-        git_cfg["repos"] = repos
-
-        if worktree_base_dir is not _UNSET:
-            if worktree_base_dir is None or (
-                isinstance(worktree_base_dir, str) and not worktree_base_dir.strip()
-            ):
-                git_cfg["worktreeBaseDir"] = None
-            else:
-                git_cfg["worktreeBaseDir"] = _canonical_path(str(worktree_base_dir))
-        else:
-            existing_base = git_cfg.get("worktreeBaseDir")
-            if isinstance(existing_base, str):
-                git_cfg["worktreeBaseDir"] = (
-                    _canonical_path(existing_base) if existing_base.strip() else None
-                )
-
-        c["schemaVersion"] = 2
-        c["capabilities"].pop("orca", None)
-
-    cfg, lock_warns = update_state_locked(
-        _sec_path(root, WORKBENCH_CONFIG),
-        _lock_path(root),
-        default_workbench_config,
-        _mutate,
-    )
-    result = dict(cfg)
-    result["warnings"] = list(lock_warns) + warnings
-    return result
-
-
-def archive_inbox_file(
-    root: str, filename: str, dest_subdir: str = "archive"
-) -> dict[str, Any]:
-    """Move an inbox file into archive/, notes/, or recipes/ safely."""
-    if dest_subdir not in ("archive", "notes", "recipes"):
-        raise ValueError(f"Unsupported destination subdir: {dest_subdir!r}")
-    abs_root = os.path.abspath(root)
-    wb_real = os.path.realpath(abs_root)
-    inbox_dir = os.path.join(abs_root, "inbox")
-    inbox_real = os.path.realpath(inbox_dir)
-    if not _is_within_dir(inbox_real, wb_real) or inbox_real == wb_real:
-        raise ValueError("Inbox directory escapes workbench root")
-
-    src = os.path.abspath(os.path.join(inbox_dir, filename))
-    if not _is_within_dir(src, inbox_dir) or src == inbox_dir or not os.path.lexists(src):
-        raise FileNotFoundError(f"Inbox file not found: {filename}")
-    src_real = os.path.realpath(src)
-    if (
-        not _is_within_dir(src_real, wb_real)
-        or not _is_within_dir(src_real, inbox_real)
-        or src_real == inbox_real
-    ):
-        raise ValueError(f"Inbox file escapes workbench root: {filename}")
-    if not os.path.isfile(src_real):
-        raise FileNotFoundError(f"Inbox file not found: {filename}")
-
-    dest_dir = os.path.join(abs_root, dest_subdir)
-    dest_dir_real = os.path.realpath(dest_dir)
-    if not _is_within_dir(dest_dir_real, wb_real) or dest_dir_real == wb_real:
-        raise ValueError(f"Destination directory escapes workbench root: {dest_subdir}")
-    os.makedirs(dest_dir_real, exist_ok=True)
-
-    dest_name = os.path.basename(src)
-    dest = os.path.join(dest_dir, dest_name)
-    dest_real = os.path.realpath(dest)
-    if (
-        not _is_within_dir(dest_real, wb_real)
-        or not _is_within_dir(dest_real, dest_dir_real)
-        or dest_real == dest_dir_real
-    ):
-        raise ValueError(f"Destination path escapes workbench root: {dest_name}")
-    if os.path.lexists(dest) or os.path.lexists(dest_real):
-        raise FileExistsError(f"Destination file already exists: {dest}")
-
-    if not os.path.islink(src):
+@contextmanager
+def _child(parent: int, name: str, *, create=False, private=True):
+    if create:
         try:
-            os.link(src, dest_real)
-            os.unlink(src)
-            return {"ok": True, "source": src, "destination": dest}
+            os.mkdir(name, 0o700, dir_fd=parent)
+            os.fsync(parent)
         except FileExistsError:
+            pass
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+    try:
+        if private:
+            _private(os.fstat(fd), 0o700)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def private_dir(fd: int, name: str):
+    """Open one existing, owned mode-700 child directory as a context manager."""
+    _component(name)
+    return _child(fd, name)
+
+
+def _reject_git(fd: int) -> None:
+    if _exists(fd, ".git") or all(_exists(fd, p) for p in ("HEAD", "objects", "refs")):
+        raise ValueError("Workbench must be outside Git repositories")
+
+
+@contextmanager
+def _directory(path: str, *, desk=False):
+    """Anchor subsequent operations to descriptors, not re-resolved path names."""
+    if ".." in _absolute(path).split("/"):
+        raise ValueError("Parent traversal is not allowed")
+    parts = os.path.normpath(path).strip("/").split("/")
+    # Darwin's system aliases are common in tempfile paths. Still use NOFOLLOW
+    # for every user-controlled component, including the workbench itself.
+    if sys.platform == "darwin" and parts[0] in ("tmp", "var"):
+        parts.insert(0, "private")
+    try:
+        with ExitStack() as stack:
+            fd = os.open("/", os.O_DIRECTORY | os.O_RDONLY)
+            stack.callback(os.close, fd)
+            for name in parts:
+                _component(name)
+                if desk:
+                    _reject_git(fd)
+                fd = stack.enter_context(_child(fd, name, private=False))
+            if desk:
+                _reject_git(fd)
+                if os.fstat(fd).st_uid != os.geteuid():
+                    raise ValueError("Workbench must be owned by the current user")
+            yield fd, "/" + "/".join(parts)
+    except _SessionDenied:
+        raise
+    except OSError as exc:
+        raise ValueError(f"Unsafe or inaccessible workbench data: {exc}") from exc
+
+
+def _regular(info: os.stat_result) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise ValueError("Expected an owned regular workbench file with exactly one link")
+
+
+def _publish(parent: int, name: str, data: bytes, *, replace=True) -> None:
+    if _exists(parent, name):
+        if not replace:
+            raise ValueError(f"Refusing to overwrite {name}")
+        _regular(os.stat(name, dir_fd=parent, follow_symlinks=False))
+    tmp = f".tmp-{secrets.token_hex(16)}"
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(fd)
+        if replace:
+            os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+        else:
+            # Atomic no-clobber publication for initialization.
+            os.link(tmp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            os.unlink(tmp, dir_fd=parent)
+    except BaseException:
+        if _exists(parent, tmp):
+            os.unlink(tmp, dir_fd=parent)
+        raise
+    os.fsync(parent)
+
+
+def publish_bytes(parent_fd: int, name: str, data: bytes, replace: bool = True) -> None:
+    """Atomically publish one mode-600 document under a trusted directory fd."""
+    _component(name)
+    _publish(parent_fd, name, data, replace=replace)
+
+
+def _encode(data: Any) -> bytes:
+    try:
+        return (json.dumps(data, allow_nan=False, ensure_ascii=False) + "\n").encode("utf-8")
+    except (TypeError, RecursionError) as exc:
+        raise ValueError("Invalid JSON value") from exc
+
+def _object(pairs: list) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return result
+
+def _read_file(parent: int, name: str) -> tuple[bytes, os.stat_result]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        _regular(info)
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            return file.read(), info
+    finally:
+        os.close(fd)
+
+def read_bytes(parent_fd: int, name: str) -> bytes:
+    _component(name)
+    return _read_file(parent_fd, name)[0]
+
+
+def _read(parent: int, name: str) -> tuple[dict, bytes]:
+    raw, info = _read_file(parent, name)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
+        encoded = _encode(data)  # Reject nonfinite numbers, overflow and lone surrogates.
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Corrupt {name}") from exc
+    if not isinstance(data, dict) or type(data.get("schemaVersion")) is not int:
+        raise ValueError(f"Invalid {name} schema")
+    if name == _CONFIG and data["schemaVersion"] in (1, 2):
+        raise _Legacy("Legacy workbench; create a new workbench in a different empty directory")
+    if data["schemaVersion"] != SCHEMA_VERSION:
+        raise ValueError(f"Unsupported {name} schema version")
+    _private(info, 0o600)
+    return data, encoded
+
+
+def _validate_ledger(state: dict) -> None:
+    if type(state.get("schemaVersion")) is not int or state["schemaVersion"] != SCHEMA_VERSION:
+        raise ValueError("Invalid ledger version")
+    for field, record_type in _MAPS.items():
+        records = state.get(field)
+        if not isinstance(records, dict) or not all(
+            isinstance(k, str) and k and isinstance(v, record_type) for k, v in records.items()
+        ):
+            raise ValueError(f"Invalid ledger field: {field}")
+    if "secretarySession" not in state:
+        raise ValueError("Missing ledger field: secretarySession")
+    _validate_secretary_session(state["secretarySession"])
+
+
+def _snapshot(sec: int) -> tuple[dict, dict, bytes]:
+    cfg, _ = _read(sec, _CONFIG)
+    _private(os.fstat(sec), 0o700)
+    roots = cfg.get("roots")
+    if (not isinstance(roots, list) or any(os.path.normpath(_absolute(p)) != p for p in roots)
+            or len(set(roots)) != len(roots)):
+        raise ValueError("Invalid workbench roots")
+    with _child(sec, "state") as folder:
+        state, encoded = _read(folder, _LEDGER)
+    _validate_ledger(state)
+    return cfg, state, encoded
+
+
+@contextmanager
+def _locked(root: str, *, write=False):
+    # The existing directory inode is stable across config/ledger replacements.
+    # Read-only probe needs no lock file and creates nothing on a missing desk.
+    with _directory(root, desk=True) as (fd, _):
+        fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        yield fd
+
+
+def probe(root: str) -> str:
+    with _locked(root) as desk:
+        if not _exists(desk, ".secretary"):
+            return "missing"
+        with _child(desk, ".secretary", private=False) as sec:
+            try:
+                _snapshot(sec)
+            except _Legacy:
+                return "legacy"
+            return "ready"
+
+
+def _code_dir(path: str) -> str:
+    if not os.path.isdir(_absolute(path)):
+        raise ValueError(f"Not a code directory: {path}")
+    return os.path.realpath(path)
+
+
+def init(root: str, roots: list[str] | None = None) -> dict:
+    """Initialize an empty desk. An existing v3 desk is a read-only no-op."""
+    if roots is None:
+        roots = []
+    if not isinstance(roots, list):
+        raise ValueError("Expected a list of code directories")
+    with _locked(root, write=True) as desk:
+        if _exists(desk, ".secretary"):
+            with _child(desk, ".secretary", private=False) as sec:
+                current, _, _ = _snapshot(sec)
+                return current
+        if set(os.listdir(desk)) - {".DS_Store"}:
+            raise ValueError("Initialize in an empty dedicated directory")
+        cfg = {"schemaVersion": SCHEMA_VERSION, "roots": list(dict.fromkeys(map(_code_dir, roots)))}
+        encoded = _encode(cfg)
+        for name in (".secretary", *FIXED_DIRS):
+            os.mkdir(name, 0o700, dir_fd=desk)
+        os.fsync(desk)
+        with _child(desk, ".secretary") as sec:
+            empty = {"schemaVersion": SCHEMA_VERSION, **{k: {} for k in _MAPS}, "secretarySession": None}
+            with _child(sec, "state", create=True) as folder:
+                _publish(folder, _LEDGER, _encode(empty), replace=False)
+            with _child(sec, _WATCHERS, create=True):
+                pass
+            publish_views(desk, cfg, empty, initial=True)
+            _publish(sec, _CONFIG, encoded, replace=False)
+            return cfg
+
+
+@contextmanager
+def _ready(root: str, *, write=False):
+    with _locked(root, write=write) as desk, _child(desk, ".secretary", private=False) as sec:
+        yield desk, sec, *_snapshot(sec)
+
+
+@contextmanager
+def documents(root: str, write: bool = False):
+    """Hold one desk lock for document I/O. Config and state are snapshots only."""
+    with _ready(root, write=write) as (desk, _, cfg, state, _):
+        yield desk, cfg, state
+
+
+def _page(parent: int, name: str, text: str) -> None:
+    import pages
+
+    _component(name)
+    data = text.encode("utf-8")
+    try:
+        current, info = _read_file(parent, name)
+    except FileNotFoundError:
+        _publish(parent, name, data, replace=False)
+        return
+    if not current.startswith((pages.MARKER + "\n").encode("utf-8")):
+        raise ValueError("Refusing to replace a handwritten page")
+    if current != data or stat.S_IMODE(info.st_mode) != 0o600:
+        _publish(parent, name, data)
+
+
+def _write_views(desk: int, cfg: dict, state: dict) -> None:
+    # Import the projections here: both desk_ops and notes use workbench storage.
+    import desk_ops
+    import notes
+    import pages
+
+    output = pages.render(desk_ops.summary(cfg, state), notes.inventory(desk))
+    top = {name: output.pop(name) for name in ("EMPLOYEES.md", "TASKS.md", "DASHBOARD.md")}
+    directory, index = PR_INDEX.split("/")
+    listing = output.pop(PR_INDEX)
+    # Publish details before their index and the landing page last.
+    with private_dir(desk, directory) as prs:
+        for path, text in output.items():
+            folder, name = os.path.split(path)
+            if folder != directory or name.startswith(".") or not name.endswith(".md"):
+                raise ValueError("Invalid PR detail path")
+            _page(prs, name, text)
+        _page(prs, index, listing)
+    for name, text in top.items():
+        _page(desk, name, text)
+
+
+def views_stale(desk_fd: int) -> bool:
+    with private_dir(desk_fd, ".secretary") as sec:
+        return _exists(sec, _STALE)
+
+
+def publish_views(desk_fd: int, cfg: dict, state: dict, *, initial: bool = False) -> bool:
+    """Refresh under the caller's exclusive lock. Only init has not yet committed."""
+    try:
+        _write_views(desk_fd, cfg, state)
+        with private_dir(desk_fd, ".secretary") as sec:
+            if _exists(sec, _STALE):
+                if read_bytes(sec, _STALE) != b"stale\n":
+                    raise ValueError("Unexpected view status file")
+                os.unlink(_STALE, dir_fd=sec)
+                os.fsync(sec)
+    except Exception:
+        if initial:
             raise
-        except OSError as exc:
-            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
-                raise
-            if os.path.lexists(dest_real):
-                raise FileExistsError(f"Destination file already exists: {dest}") from exc
-
-    shutil.move(src, dest_real)
-    return {"ok": True, "source": src, "destination": dest}
-
-
-def _list_inbox_files(root: str) -> list[str]:
-    inbox_dir = os.path.join(os.path.abspath(root), "inbox")
-    if not os.path.isdir(inbox_dir):
-        return []
-    return sorted(
-        name
-        for name in os.listdir(inbox_dir)
-        if not name.startswith(".") and os.path.isfile(os.path.join(inbox_dir, name))
-    )
+        # Never invite a retry of committed mail, notes or ledger changes, even
+        # if the disk is too full to record the warning. Keep it out of state/.
+        with suppress(Exception), private_dir(desk_fd, ".secretary") as sec:
+            if not _exists(sec, _STALE):
+                _publish(sec, _STALE, b"stale\n", replace=False)
+        return False
+    return True
 
 
-def _find_due_reminders(items: list[dict[str, Any]], now_epoch: float) -> list[dict[str, Any]]:
-    due: list[dict[str, Any]] = []
-    for it in items:
-        status = it.get("status")
-        if status in ITEM_TERMINAL_STATUSES:
-            continue
-        if status == "snoozed":
-            snooze_ts = parse_iso_ts(it.get("snoozeUntil"))
-            if snooze_ts is not None and snooze_ts <= now_epoch:
-                due.append(it)
-            continue
-        due_ts = parse_iso_ts(it.get("dueAt"))
-        if due_ts is not None and due_ts <= now_epoch:
-            due.append(it)
-    due.sort(key=lambda x: (_PRIORITY_RANK.get(x.get("priority", "normal"), 1), x.get("dueAt") or "", x.get("id") or ""))
-    return due
+def render(root: str) -> dict:
+    with documents(root, write=True) as (desk, cfg, state):
+        if not publish_views(desk, cfg, state):
+            raise ValueError("Could not refresh pages; check source Markdown and generated page paths")
+        return {"rendered": True}
 
 
-def _append_archive_markdown(root: str, archived_items: list[dict[str, Any]], now_iso: str) -> str | None:
-    if not archived_items:
-        return None
-    ym = now_iso[:7]
-    rel_path = os.path.join("archive", ym, "ledger-archive.md")
-    abs_path = os.path.join(os.path.abspath(root), rel_path)
-    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-    is_new = not os.path.exists(abs_path)
-    lines: list[str] = []
-    if is_new:
-        lines.append(f"# Ledger Archive ({ym})\n\n")
-    for it in sorted(archived_items, key=lambda x: str(x.get("id") or "")):
-        closed_at = it.get("closedAt") or it.get("updatedAt") or ""
-        lines.append(
-            f"- [{it.get('id')}] ({it.get('kind')}/{it.get('status')}) "
-            f"**{it.get('title')}** — closedAt: `{closed_at}` | priority: `{it.get('priority')}`\n"
-        )
-    with open(abs_path, "a", encoding="utf-8") as fh:
-        fh.writelines(lines)
-        fh.flush()
-        os.fsync(fh.fileno())
-    return rel_path
+def config(root: str) -> dict:
+    """Read stored metadata without resolving old code paths."""
+    with documents(root) as (_, cfg, _):
+        return cfg
 
 
-def _load_radar_summary(root: str) -> dict[str, Any]:
-    radar_path = _sec_path(root, RADAR_CACHE_FILE)
-    pr_path = _sec_path(root, PR_COMMENTS_FILE)
-    radar, _ = load_json_safe(radar_path, dict) if os.path.exists(radar_path) else ({}, [])
-    pr_comments, _ = load_json_safe(pr_path, dict) if os.path.exists(pr_path) else ({}, [])
-    return {"radar": radar, "prComments": pr_comments}
+def _save_changes(sec: int, state: dict, before: bytes) -> bool:
+    _validate_ledger(state)
+    encoded = _encode(state)
+    # Empty transactions must not replace ledger.json or trigger kqueue events.
+    if encoded == before:
+        return False
+    with _child(sec, "state") as folder:
+        _publish(folder, _LEDGER, encoded)
+    return True
 
 
-def _format_employee_identity(emp: dict[str, Any]) -> str:
-    parts: list[str] = []
-    endpoint = emp.get("rexBlockId") or emp.get("orcaAddress")
-    if endpoint:
-        parts.append(f"`{endpoint}`")
-    mail_addr = emp.get("mailAddress")
-    if isinstance(mail_addr, str) and mail_addr:
-        parts.append(f"mail:`{mail_addr[:12]}`")
-    return f" [{' | '.join(parts)}]" if parts else ""
+def load(root: str) -> dict:
+    with documents(root) as (_, _, state):
+        return state
 
 
-def render_employees_markdown(employees: list[dict[str, Any]]) -> str:
-    """Deterministically render EMPLOYEES.md content."""
-    active_emps = sorted(
-        [e for e in employees if e.get("status") not in EMPLOYEE_TERMINAL_STATUSES],
-        key=lambda e: str(e.get("id") or ""),
-    )
-    closed_emps = sorted(
-        [e for e in employees if e.get("status") in EMPLOYEE_TERMINAL_STATUSES],
-        key=lambda e: str(e.get("id") or ""),
-    )
-
-    emp_lines = ["# Employees\n", "\n## Active\n"]
-    if active_emps:
-        for e in active_emps:
-            branch = f" (`{e['branch']}`)" if e.get("branch") else ""
-            ident = _format_employee_identity(e)
-            prog = f" — {e['lastProgress']}" if e.get("lastProgress") else ""
-            emp_lines.append(
-                f"- [{e['id']}] `{e['status']}` **{e['title']}** ({e.get('agent') or 'agent'}){branch}{ident}{prog}\n"
-            )
-    else:
-        emp_lines.append("- _None_\n")
-
-    emp_lines.append("\n## Closed\n")
-    if closed_emps:
-        for e in closed_emps:
-            emp_lines.append(f"- [{e['id']}] `{e['status']}` {e['title']}\n")
-    else:
-        emp_lines.append("- _None_\n")
-    return "".join(emp_lines)
+def mutate(root: str, fn: Callable[[dict], Any]) -> Any:
+    """Run a short in-place ledger mutation. No external work or nested transactions."""
+    with _ready(root, write=True) as (desk, sec, cfg, state, before):
+        result = fn(state)
+        if _save_changes(sec, state, before):
+            publish_views(desk, cfg, state)
+        return result
 
 
-def render_dashboard_markdown(
-    *,
-    due_items: list[dict[str, Any]] | None = None,
-    inbox_files: list[str] | None = None,
-    employees: list[dict[str, Any]] | None = None,
-    open_items: list[dict[str, Any]] | None = None,
-    radar_summary: dict[str, Any] | None = None,
-) -> str:
-    """Deterministically render DASHBOARD.md content."""
-    due_list = list(due_items or [])
-    inbox_list = list(inbox_files or [])
-    emp_list = list(employees or [])
-    open_list = list(open_items or [])
-    ext = radar_summary or {"radar": {}, "prComments": {}}
-
-    active_emps = sorted(
-        [e for e in emp_list if e.get("status") not in EMPLOYEE_TERMINAL_STATUSES],
-        key=lambda e: str(e.get("id") or ""),
-    )
-
-    dash_lines = ["# Secretary Dashboard\n", "\n## Due Reminders & Tasks\n"]
-    if due_list:
-        for it in due_list:
-            dash_lines.append(
-                f"- [{it['id']}] [{it['priority']}] **{it['title']}** (due `{it.get('dueAt') or it.get('snoozeUntil')}`)\n"
-            )
-    else:
-        dash_lines.append("- _No due items_\n")
-
-    dash_lines.append("\n## Inbox Backlog\n")
-    if inbox_list:
-        for name in inbox_list:
-            dash_lines.append(f"- `inbox/{name}`\n")
-    else:
-        dash_lines.append("- _Empty_\n")
-
-    dash_lines.append("\n## Active Employees\n")
-    if active_emps:
-        for e in active_emps:
-            ident = _format_employee_identity(e)
-            dash_lines.append(f"- [{e['id']}] `{e['status']}` **{e['title']}**{ident}\n")
-    else:
-        dash_lines.append("- _No active employees_\n")
-
-    dash_lines.append("\n## External Radar\n")
-    radar_data = ext.get("radar") or {}
-    pr_data = ext.get("prComments") or {}
-    if radar_data or pr_data:
-        if radar_data:
-            prs = radar_data.get("prs") or []
-            issues = radar_data.get("linearIssues") or []
-            dash_lines.append(
-                f"- Radar cache: {len(prs)} PR(s), {len(issues)} Linear issue(s)\n"
-            )
-        if pr_data:
-            threads = pr_data.get("items") or pr_data.get("threads") or []
-            dash_lines.append(f"- PR comments cache: {len(threads)} item(s)\n")
-    else:
-        dash_lines.append("- _No radar cache_\n")
-
-    # Needs Human unified at the bottom
-    needs_human_lines: list[str] = []
-    for e in active_emps:
-        if e.get("status") == "needs_human":
-            needs_human_lines.append(
-                f"- [{e['id']}] Employee `{e['title']}`: {e.get('lastProgress') or 'needs human'}\n"
-            )
-    for it in open_list:
-        if it.get("kind") == "decision":
-            needs_human_lines.append(f"- [{it['id']}] Decision: **{it['title']}**\n")
-    for item in (pr_data.get("needsHuman") or []):
-        if isinstance(item, dict):
-            needs_human_lines.append(
-                f"- [PR] {item.get('summary') or item.get('key') or 'PR item'}\n"
-            )
-
-    dash_lines.append("\n## Needs Human\n")
-    if needs_human_lines:
-        dash_lines.extend(needs_human_lines)
-    else:
-        dash_lines.append("- _None_\n")
-    return "".join(dash_lines)
+def watcher_lock_path(root: str, actor: str, generation: str) -> str:
+    filename = _validate_watcher_identity(actor, generation)
+    with _directory(root, desk=True) as (desk, path), _child(desk, ".secretary") as sec, _child(sec, _WATCHERS):
+        return os.path.join(path, ".secretary", _WATCHERS, filename)
 
 
-def render_views(
-    root: str,
-    *,
-    ledger: dict[str, Any] | None = None,
-    now_iso: str | None = None,
-) -> dict[str, str]:
-    """Deterministically render DASHBOARD.md, TASKS.md, and EMPLOYEES.md."""
-    abs_root = os.path.abspath(root)
-    if ledger is None:
-        ledger, _ = load_json_safe(_sec_path(abs_root, LEDGER_FILE), _default_ledger)
-    ts_iso = now_iso or ledger.get("lastTidyAt") or utc_now_iso()
-    now_epoch = parse_iso_ts(ts_iso) or 0.0
-
-    items = list(ledger.get("items") or [])
-    employees = list(ledger.get("employees") or [])
-    inbox_files = _list_inbox_files(abs_root)
-    due_items = _find_due_reminders(items, now_epoch)
-    ext = _load_radar_summary(abs_root)
-
-    # --- TASKS.md ---
-    def _item_sort_key(it: dict[str, Any]) -> tuple[int, str, str]:
-        return (
-            _PRIORITY_RANK.get(it.get("priority", "normal"), 1),
-            str(it.get("dueAt") or "9999"),
-            str(it.get("id") or ""),
-        )
-
-    open_items = sorted([i for i in items if i.get("status") == "open"], key=_item_sort_key)
-    snoozed_items = sorted([i for i in items if i.get("status") == "snoozed"], key=_item_sort_key)
-    closed_items = sorted(
-        [i for i in items if i.get("status") in ITEM_TERMINAL_STATUSES],
-        key=lambda i: str(i.get("id") or ""),
-    )
-
-    task_lines = ["# Tasks\n", "\n## Open\n"]
-    if open_items:
-        for it in open_items:
-            due = f" (due `{it['dueAt']}`)" if it.get("dueAt") else ""
-            task_lines.append(
-                f"- [{it['id']}] [{it['priority']}] ({it['kind']}) **{it['title']}**{due}\n"
-            )
-    else:
-        task_lines.append("- _None_\n")
-
-    task_lines.append("\n## Snoozed\n")
-    if snoozed_items:
-        for it in snoozed_items:
-            until = f" (until `{it['snoozeUntil']}`)" if it.get("snoozeUntil") else ""
-            task_lines.append(f"- [{it['id']}] ({it['kind']}) **{it['title']}**{until}\n")
-    else:
-        task_lines.append("- _None_\n")
-
-    task_lines.append("\n## Closed\n")
-    if closed_items:
-        for it in closed_items:
-            task_lines.append(f"- [{it['id']}] ({it['status']}) {it['title']}\n")
-    else:
-        task_lines.append("- _None_\n")
-
-    rendered = {
-        "DASHBOARD.md": render_dashboard_markdown(
-            due_items=due_items,
-            inbox_files=inbox_files,
-            employees=employees,
-            open_items=open_items,
-            radar_summary=ext,
-        ),
-        "TASKS.md": "".join(task_lines),
-        "EMPLOYEES.md": render_employees_markdown(employees),
-    }
-    for filename, content in rendered.items():
-        _atomic_write_text(os.path.join(abs_root, filename), content)
-    return rendered
-
-
-def tidy_workbench(
-    root: str, now_iso: str | None = None
-) -> dict[str, Any]:
-    """Run workbench tidy: check due items/inbox, archive aged closed items, render views."""
-    abs_root = os.path.abspath(root)
-    ts_iso = now_iso or utc_now_iso()
-    now_epoch = parse_iso_ts(ts_iso)
-    if now_epoch is None:
-        raise ValueError(f"Invalid now_iso: {now_iso!r}")
-
-    raw_cfg, cfg_warns = load_json_safe(
-        _sec_path(abs_root, WORKBENCH_CONFIG), default_workbench_config
-    )
-    cfg = _normalize_workbench_config(raw_cfg)
-    archive_days = int(cfg.get("archiveAfterDays", 14))
-    archive_cutoff = now_epoch - archive_days * 86400
-
-    archived_box: list[dict[str, Any]] = []
-    archive_file_box: list[str | None] = [None]
-
-    def _mutate(ledger: dict[str, Any]) -> None:
-        items = ledger.get("items") or []
-        to_archive: list[dict[str, Any]] = []
-        kept: list[dict[str, Any]] = []
-        for it in items:
-            if it.get("status") in ITEM_TERMINAL_STATUSES:
-                ref_ts = parse_iso_ts(it.get("closedAt") or it.get("updatedAt"))
-                if ref_ts is not None and ref_ts <= archive_cutoff:
-                    to_archive.append(it)
-                    continue
-            kept.append(it)
-        archive_file_box[0] = _append_archive_markdown(abs_root, to_archive, ts_iso)
-        archived_box[:] = to_archive
-        ledger["items"] = kept
-        ledger["lastTidyAt"] = ts_iso
-
-    ledger, ledger_warns = update_state_locked(
-        _sec_path(abs_root, LEDGER_FILE), _lock_path(abs_root), _default_ledger, _mutate
-    )
-    archive_file = archive_file_box[0]
-    render_views(abs_root, ledger=ledger, now_iso=ts_iso)
-
-    due_items = _find_due_reminders(ledger.get("items") or [], now_epoch)
-    inbox_files = _list_inbox_files(abs_root)
-    needs_human_count = sum(
-        1 for e in (ledger.get("employees") or []) if e.get("status") == "needs_human"
-    ) + sum(
-        1
-        for i in (ledger.get("items") or [])
-        if i.get("kind") == "decision" and i.get("status") == "open"
-    )
-
-    return {
-        "ok": True,
-        "root": abs_root,
-        "dueReminders": [i["id"] for i in due_items],
-        "unprocessedInbox": inbox_files,
-        "archivedCount": len(archived_box),
-        "archiveFile": archive_file,
-        "needsHumanCount": needs_human_count,
-        "views": list(RENDERED_VIEWS),
-        "lastTidyAt": ts_iso,
-        "warnings": cfg_warns + ledger_warns,
-    }
+def is_watcher_active(root: str, actor: str, generation: str) -> bool:
+    filename = _validate_watcher_identity(actor, generation)
+    with _directory(root, desk=True) as (desk, _), _child(desk, ".secretary") as sec, _child(sec, _WATCHERS) as watchers:
+        try:
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=watchers)
+        except FileNotFoundError:
+            return False
+        try:
+            _regular(os.fstat(fd))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
