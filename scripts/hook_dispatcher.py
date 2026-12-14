@@ -30,7 +30,8 @@ def _is_top_level(p: dict[str, Any]) -> bool:
 
 
 def _parse_secretary_cmd(p: dict[str, Any]) -> str | None:
-    if p.get("hookEventName") != "PreInvocation" or p.get("invocationNum") != 0:
+    inv = p.get("invocationNum")
+    if p.get("hookEventName") != "PreInvocation" or (inv is not None and not (type(inv) is int and inv == 0)):
         return None
     text = p["lastUserInput"].strip() if isinstance(p.get("lastUserInput"), str) else ""
     first = text.splitlines()[0].strip() if text else ""
@@ -41,6 +42,11 @@ def _parse_secretary_cmd(p: dict[str, Any]) -> str | None:
             rest = first[len(prefix):].strip()
             return rest.split()[0].lower() if rest else ""
     return None
+
+
+def _not_continuing(p: dict[str, Any]) -> bool:
+    val = p.get("continuationActive")
+    return val is None or val is False
 
 
 def _step_count(p: dict[str, Any]) -> int | None:
@@ -137,7 +143,7 @@ def _handle_employee(event: str, payload: dict[str, Any], env: dict[str, str]) -
                 n = int(res.get("count", 1))
                 return _inject(f"[agy-secretary] 信箱有 {n} 封待领新信件，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
             return {}
-        if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and payload.get("continuationActive") is False:
+        if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and _not_continuing(payload):
             state = wb.load(root)
             letters.verify_employee(root, state, caller, cwd=cwd, conversation_id=conv_id)
             if letters.pending_messages(state, emp_id, generation=gen):
@@ -248,7 +254,7 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
                 parts.append(f"[agy-secretary] 秘书信箱有 {n} 封员工新回信，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
             return _inject("\n\n".join(parts)) if parts else {}
 
-        if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and payload.get("continuationActive") is False:
+        if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and _not_continuing(payload):
             state = wb.load(wb_root)
             session = state.get("secretarySession")
             if session is None or session.get("conversationId") != conv_id:

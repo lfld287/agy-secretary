@@ -280,6 +280,45 @@ class TestHooks(unittest.TestCase):
         self.assertIn("已退出秘书模式", out["injectSteps"][0]["systemMessage"]["systemMessage"])
         self.assertIsNone(employees.current_secretary_session(self.root))
 
+    def test_protojson_omitted_zero_and_false_defaults(self) -> None:
+        # PreInvocation omitting invocationNum activates /secretary; non-zero or non-int does not.
+        for bad_inv in (1, False, "0"):
+            rc, out, _ = _run_hook(
+                self._payload("PreInvocation", cid="sec-p", invocationNum=bad_inv, lastUserInput="/secretary")
+            )
+            self.assertEqual((rc, out), (0, {}))
+        self.assertIsNone(employees.current_secretary_session(self.root))
+
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-p", lastUserInput="/secretary"))
+        self.assertEqual(rc, 0)
+        self.assertIn("<agy-secretary>", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-p")
+
+        # Employee Stop omitting continuationActive -> continue; continuationActive=True -> {}.
+        employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), "emp-p")
+        letters.send(self.root, to=self.emp_id, text="task", env={}, cwd=self.root)
+        rc, out, _ = _run_hook(
+            self._payload("Stop", cid="emp-p", cwd=str(self.wt), terminationReason="NO_TOOL_CALL"),
+            env=self.emp_env,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["decision"], "continue")
+        rc, out, _ = _run_hook(
+            self._payload("Stop", cid="emp-p", cwd=str(self.wt), terminationReason="NO_TOOL_CALL", continuationActive=True),
+            env=self.emp_env,
+        )
+        self.assertEqual((rc, out), (0, {}))
+
+        # Secretary Stop omitting continuationActive -> continue; continuationActive=True -> {}.
+        letters.send(self.root, to="secretary", text="reply", env=self.emp_env, cwd=str(self.wt), conversation_id="emp-p")
+        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-p", terminationReason="NO_TOOL_CALL"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["decision"], "continue")
+        rc, out, _ = _run_hook(
+            self._payload("Stop", cid="sec-p", terminationReason="NO_TOOL_CALL", continuationActive=True)
+        )
+        self.assertEqual((rc, out), (0, {}))
+
     def test_bad_stdin_fail_open(self) -> None:
         for bad in ("", "{not-json", "[]", "null"):
             rc, out, _ = _run_hook(bad)
