@@ -1,5 +1,5 @@
 {
   "name": "agy-secretary",
   "version": "0.1.0",
-  "description": "Personal AI chief-of-staff workbench for tasks, reminders, Orca employees, and external radar."
+  "description": "Personal AI chief-of-staff workbench for tasks, reminders, Rex employees with bidirectional agy<->agy mailbox, Git worktrees, and external radar."
 }

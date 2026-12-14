@@ -108,14 +108,25 @@ def require_workbench(ctx: WorkbenchContext) -> str:
 
 
 def default_workbench_config() -> dict[str, Any]:
-    """Return the default workbench.json configuration."""
+    """Return the default workbench.json configuration (schemaVersion 2)."""
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "capabilities": {
-            "orca": True,
+            "rex": True,
             "github": True,
             "linear": True,
             "prComments": True,
+            "mailbox": True,
+        },
+        "rex": {
+            "defaultSession": None,
+            "fallbackWakeOnIdle": False,
+            "agyArgs": [],
+        },
+        "git": {
+            "repoRoots": [],
+            "repos": [],
+            "worktreeBaseDir": None,
         },
         "cooldowns": {
             "urgentReminderMinutes": 60,
@@ -127,6 +138,106 @@ def default_workbench_config() -> dict[str, Any]:
             "limit": 20,
         },
     }
+
+
+_VALID_CAPABILITIES = frozenset({"rex", "github", "linear", "prComments", "mailbox"})
+
+
+def _canonical_path(path: str) -> str:
+    return os.path.realpath(os.path.abspath(os.path.expanduser(str(path).strip())))
+
+
+def _dedupe_canonical_paths(paths: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in paths:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        canon = _canonical_path(raw)
+        if canon not in seen:
+            seen.add(canon)
+            result.append(canon)
+    return result
+
+
+def _coerce_path_list(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    return [str(v) for v in value if isinstance(v, str) and v.strip()]
+
+
+def _normalize_workbench_config(raw: Any) -> dict[str, Any]:
+    """Normalize a workbench.json dict (v1 or v2) in memory without dropping custom fields."""
+    defaults = default_workbench_config()
+    if not isinstance(raw, dict):
+        return defaults
+
+    cfg: dict[str, Any] = dict(raw)
+    cfg.setdefault("schemaVersion", defaults["schemaVersion"])
+
+    raw_caps = raw.get("capabilities")
+    caps: dict[str, Any] = dict(defaults["capabilities"])
+    if isinstance(raw_caps, dict):
+        for k, v in raw_caps.items():
+            caps[k] = v
+        if "rex" not in raw_caps and "orca" in raw_caps:
+            caps["rex"] = bool(raw_caps["orca"])
+        elif "rex" in raw_caps:
+            caps["rex"] = bool(raw_caps["rex"])
+        for k in ("github", "linear", "prComments", "mailbox"):
+            if k in raw_caps:
+                caps[k] = bool(raw_caps[k])
+    cfg["capabilities"] = caps
+
+    raw_rex = raw.get("rex")
+    rex_cfg: dict[str, Any] = dict(defaults["rex"])
+    if isinstance(raw_rex, dict):
+        rex_cfg.update(raw_rex)
+        if rex_cfg.get("defaultSession") == "":
+            rex_cfg["defaultSession"] = None
+        rex_cfg["fallbackWakeOnIdle"] = bool(rex_cfg.get("fallbackWakeOnIdle", False))
+        agy_args = rex_cfg.get("agyArgs")
+        rex_cfg["agyArgs"] = [str(a) for a in agy_args] if isinstance(agy_args, list) else []
+    cfg["rex"] = rex_cfg
+
+    raw_git = raw.get("git")
+    git_cfg: dict[str, Any] = dict(defaults["git"])
+    if isinstance(raw_git, dict):
+        git_cfg.update(raw_git)
+        raw_roots = git_cfg.get("repoRoots")
+        git_cfg["repoRoots"] = [str(p) for p in raw_roots] if isinstance(raw_roots, list) else []
+        raw_repos = git_cfg.get("repos")
+        git_cfg["repos"] = [str(p) for p in raw_repos] if isinstance(raw_repos, list) else []
+        if git_cfg.get("worktreeBaseDir") == "":
+            git_cfg["worktreeBaseDir"] = None
+    cfg["git"] = git_cfg
+
+    raw_cooldowns = raw.get("cooldowns")
+    cooldowns: dict[str, Any] = dict(defaults["cooldowns"])
+    if isinstance(raw_cooldowns, dict):
+        cooldowns.update(raw_cooldowns)
+    cfg["cooldowns"] = cooldowns
+
+    if "archiveAfterDays" not in cfg:
+        cfg["archiveAfterDays"] = defaults["archiveAfterDays"]
+
+    raw_linear = raw.get("linear")
+    linear_cfg: dict[str, Any] = dict(defaults["linear"])
+    if isinstance(raw_linear, dict):
+        linear_cfg.update(raw_linear)
+    cfg["linear"] = linear_cfg
+
+    return cfg
+
+
+def load_workbench_config(root: str) -> dict[str, Any]:
+    """Load and normalize .secretary/workbench.json with smooth v1 compatibility."""
+    raw, _ = load_json_safe(
+        _sec_path(root, WORKBENCH_CONFIG), default_workbench_config
+    )
+    return _normalize_workbench_config(raw)
 
 
 def _default_ledger() -> dict[str, Any]:
@@ -464,6 +575,12 @@ def upsert_employee(
     worktree_path: str | None = None,
     branch: str | None = None,
     orca_address: str | None = None,
+    rex_block_id: str | None = None,
+    rex_session: str | None = None,
+    rex_window_id: str | None = None,
+    mail_address: str | None = None,
+    mail_generation: str | None = None,
+    conversation_id: str | None = None,
     status: str | None = None,
     brief_summary: str | None = None,
     last_progress: str | None = None,
@@ -487,26 +604,26 @@ def upsert_employee(
         if emp_id:
             existing = next((e for e in employees if e.get("id") == emp_id), None)
         elif not create_new:
-            if worktree_id:
-                existing = next(
-                    (
-                        e
-                        for e in employees
-                        if e.get("worktreeId") == worktree_id
-                        and e.get("status") not in EMPLOYEE_TERMINAL_STATUSES
-                    ),
-                    None,
-                )
-            if existing is None and orca_address:
-                existing = next(
-                    (
-                        e
-                        for e in employees
-                        if e.get("orcaAddress") == orca_address
-                        and e.get("status") not in EMPLOYEE_TERMINAL_STATUSES
-                    ),
-                    None,
-                )
+            match_keys = (
+                ("mailAddress", mail_address),
+                ("rexBlockId", rex_block_id),
+                ("worktreePath", worktree_path),
+                ("worktreeId", worktree_id),
+                ("orcaAddress", orca_address),
+            )
+            for field_name, field_val in match_keys:
+                if field_val:
+                    existing = next(
+                        (
+                            e
+                            for e in employees
+                            if e.get(field_name) == field_val
+                            and e.get("status") not in EMPLOYEE_TERMINAL_STATUSES
+                        ),
+                        None,
+                    )
+                    if existing is not None:
+                        break
 
         if existing is None:
             existing_ids = {str(e.get("id")) for e in employees}
@@ -520,6 +637,12 @@ def upsert_employee(
                 "worktreePath": worktree_path,
                 "branch": branch,
                 "orcaAddress": orca_address,
+                "rexBlockId": rex_block_id,
+                "rexSession": rex_session,
+                "rexWindowId": rex_window_id,
+                "mailAddress": mail_address,
+                "mailGeneration": mail_generation,
+                "conversationId": conversation_id,
                 "status": status or "planned",
                 "briefSummary": brief_summary or "",
                 "lastProgress": last_progress or "",
@@ -540,6 +663,12 @@ def upsert_employee(
             "worktreePath": worktree_path,
             "branch": branch,
             "orcaAddress": orca_address,
+            "rexBlockId": rex_block_id,
+            "rexSession": rex_session,
+            "rexWindowId": rex_window_id,
+            "mailAddress": mail_address,
+            "mailGeneration": mail_generation,
+            "conversationId": conversation_id,
             "briefSummary": brief_summary,
             "lastProgress": last_progress,
             "lastCheckedAt": last_checked_at,
@@ -591,15 +720,114 @@ def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     return base
 
 
-def update_workbench_config(root: str, patch: dict[str, Any]) -> dict[str, Any]:
-    """Deep-merge a patch into .secretary/workbench.json under lock."""
-    cfg, _ = update_state_locked(
+def update_workbench_config(
+    root: str,
+    patch: dict[str, Any] | None = None,
+    *,
+    capabilities: dict[str, bool] | None = None,
+    rex_session: Any = _UNSET,
+    rex_fallback_wake: bool | None = None,
+    agy_args: list[str] | None = None,
+    add_repo_root: str | list[str] | tuple[str, ...] | None = None,
+    remove_repo_root: str | list[str] | tuple[str, ...] | None = None,
+    add_repo: str | list[str] | tuple[str, ...] | None = None,
+    remove_repo: str | list[str] | tuple[str, ...] | None = None,
+    worktree_base_dir: Any = _UNSET,
+) -> dict[str, Any]:
+    """Update .secretary/workbench.json under lock, upgrading schemaVersion to 2."""
+    warnings: list[str] = []
+
+    def _apply_capabilities(target_caps: dict[str, Any], incoming: dict[str, Any]) -> None:
+        for key in incoming:
+            if key != "orca" and key not in _VALID_CAPABILITIES:
+                raise ValueError(f"Unsupported capability: {key!r}")
+        if "orca" in incoming:
+            warn_msg = "Capability 'orca' is a deprecated alias for 'rex'; mapped to 'capabilities.rex'."
+            if warn_msg not in warnings:
+                warnings.append(warn_msg)
+            if "rex" not in incoming:
+                target_caps["rex"] = bool(incoming["orca"])
+        for key, val in incoming.items():
+            if key == "orca":
+                continue
+            target_caps[key] = bool(val)
+
+    def _mutate(c: dict[str, Any]) -> None:
+        normalized = _normalize_workbench_config(c)
+        c.clear()
+        c.update(normalized)
+
+        if patch:
+            patch_copy = {k: v for k, v in patch.items() if k != "capabilities"}
+            if patch_copy:
+                _deep_merge(c, patch_copy)
+            patch_caps = patch.get("capabilities")
+            if isinstance(patch_caps, dict):
+                _apply_capabilities(c["capabilities"], patch_caps)
+
+        if capabilities is not None:
+            _apply_capabilities(c["capabilities"], capabilities)
+
+        rex_cfg = c.setdefault("rex", dict(default_workbench_config()["rex"]))
+        if rex_session is not _UNSET:
+            if rex_session is None or (isinstance(rex_session, str) and not rex_session.strip()):
+                rex_cfg["defaultSession"] = None
+            else:
+                rex_cfg["defaultSession"] = str(rex_session).strip()
+        if rex_fallback_wake is not None:
+            rex_cfg["fallbackWakeOnIdle"] = bool(rex_fallback_wake)
+        if agy_args is not None:
+            rex_cfg["agyArgs"] = [str(a) for a in agy_args]
+
+        git_cfg = c.setdefault("git", dict(default_workbench_config()["git"]))
+        roots = _dedupe_canonical_paths(
+            git_cfg.get("repoRoots") if isinstance(git_cfg.get("repoRoots"), list) else []
+        )
+        add_roots = _coerce_path_list(add_repo_root)
+        if add_roots:
+            roots = _dedupe_canonical_paths(roots + add_roots)
+        rem_roots = {_canonical_path(p) for p in _coerce_path_list(remove_repo_root)}
+        if rem_roots:
+            roots = [p for p in roots if p not in rem_roots]
+        git_cfg["repoRoots"] = roots
+
+        repos = _dedupe_canonical_paths(
+            git_cfg.get("repos") if isinstance(git_cfg.get("repos"), list) else []
+        )
+        add_repos = _coerce_path_list(add_repo)
+        if add_repos:
+            repos = _dedupe_canonical_paths(repos + add_repos)
+        rem_repos = {_canonical_path(p) for p in _coerce_path_list(remove_repo)}
+        if rem_repos:
+            repos = [p for p in repos if p not in rem_repos]
+        git_cfg["repos"] = repos
+
+        if worktree_base_dir is not _UNSET:
+            if worktree_base_dir is None or (
+                isinstance(worktree_base_dir, str) and not worktree_base_dir.strip()
+            ):
+                git_cfg["worktreeBaseDir"] = None
+            else:
+                git_cfg["worktreeBaseDir"] = _canonical_path(str(worktree_base_dir))
+        else:
+            existing_base = git_cfg.get("worktreeBaseDir")
+            if isinstance(existing_base, str):
+                git_cfg["worktreeBaseDir"] = (
+                    _canonical_path(existing_base) if existing_base.strip() else None
+                )
+
+        c["schemaVersion"] = 2
+        c["capabilities"].pop("orca", None)
+
+    cfg, lock_warns = update_state_locked(
         _sec_path(root, WORKBENCH_CONFIG),
         _lock_path(root),
         default_workbench_config,
-        lambda c: _deep_merge(c, patch),
+        _mutate,
     )
-    return cfg
+    result = dict(cfg)
+    result["warnings"] = list(lock_warns) + warnings
+    return result
 
 
 def archive_inbox_file(
@@ -724,6 +952,133 @@ def _load_radar_summary(root: str) -> dict[str, Any]:
     return {"radar": radar, "prComments": pr_comments}
 
 
+def _format_employee_identity(emp: dict[str, Any]) -> str:
+    parts: list[str] = []
+    endpoint = emp.get("rexBlockId") or emp.get("orcaAddress")
+    if endpoint:
+        parts.append(f"`{endpoint}`")
+    mail_addr = emp.get("mailAddress")
+    if isinstance(mail_addr, str) and mail_addr:
+        parts.append(f"mail:`{mail_addr[:12]}`")
+    return f" [{' | '.join(parts)}]" if parts else ""
+
+
+def render_employees_markdown(employees: list[dict[str, Any]]) -> str:
+    """Deterministically render EMPLOYEES.md content."""
+    active_emps = sorted(
+        [e for e in employees if e.get("status") not in EMPLOYEE_TERMINAL_STATUSES],
+        key=lambda e: str(e.get("id") or ""),
+    )
+    closed_emps = sorted(
+        [e for e in employees if e.get("status") in EMPLOYEE_TERMINAL_STATUSES],
+        key=lambda e: str(e.get("id") or ""),
+    )
+
+    emp_lines = ["# Employees\n", "\n## Active\n"]
+    if active_emps:
+        for e in active_emps:
+            branch = f" (`{e['branch']}`)" if e.get("branch") else ""
+            ident = _format_employee_identity(e)
+            prog = f" — {e['lastProgress']}" if e.get("lastProgress") else ""
+            emp_lines.append(
+                f"- [{e['id']}] `{e['status']}` **{e['title']}** ({e.get('agent') or 'agent'}){branch}{ident}{prog}\n"
+            )
+    else:
+        emp_lines.append("- _None_\n")
+
+    emp_lines.append("\n## Closed\n")
+    if closed_emps:
+        for e in closed_emps:
+            emp_lines.append(f"- [{e['id']}] `{e['status']}` {e['title']}\n")
+    else:
+        emp_lines.append("- _None_\n")
+    return "".join(emp_lines)
+
+
+def render_dashboard_markdown(
+    *,
+    due_items: list[dict[str, Any]] | None = None,
+    inbox_files: list[str] | None = None,
+    employees: list[dict[str, Any]] | None = None,
+    open_items: list[dict[str, Any]] | None = None,
+    radar_summary: dict[str, Any] | None = None,
+) -> str:
+    """Deterministically render DASHBOARD.md content."""
+    due_list = list(due_items or [])
+    inbox_list = list(inbox_files or [])
+    emp_list = list(employees or [])
+    open_list = list(open_items or [])
+    ext = radar_summary or {"radar": {}, "prComments": {}}
+
+    active_emps = sorted(
+        [e for e in emp_list if e.get("status") not in EMPLOYEE_TERMINAL_STATUSES],
+        key=lambda e: str(e.get("id") or ""),
+    )
+
+    dash_lines = ["# Secretary Dashboard\n", "\n## Due Reminders & Tasks\n"]
+    if due_list:
+        for it in due_list:
+            dash_lines.append(
+                f"- [{it['id']}] [{it['priority']}] **{it['title']}** (due `{it.get('dueAt') or it.get('snoozeUntil')}`)\n"
+            )
+    else:
+        dash_lines.append("- _No due items_\n")
+
+    dash_lines.append("\n## Inbox Backlog\n")
+    if inbox_list:
+        for name in inbox_list:
+            dash_lines.append(f"- `inbox/{name}`\n")
+    else:
+        dash_lines.append("- _Empty_\n")
+
+    dash_lines.append("\n## Active Employees\n")
+    if active_emps:
+        for e in active_emps:
+            ident = _format_employee_identity(e)
+            dash_lines.append(f"- [{e['id']}] `{e['status']}` **{e['title']}**{ident}\n")
+    else:
+        dash_lines.append("- _No active employees_\n")
+
+    dash_lines.append("\n## External Radar\n")
+    radar_data = ext.get("radar") or {}
+    pr_data = ext.get("prComments") or {}
+    if radar_data or pr_data:
+        if radar_data:
+            prs = radar_data.get("prs") or []
+            issues = radar_data.get("linearIssues") or []
+            dash_lines.append(
+                f"- Radar cache: {len(prs)} PR(s), {len(issues)} Linear issue(s)\n"
+            )
+        if pr_data:
+            threads = pr_data.get("items") or pr_data.get("threads") or []
+            dash_lines.append(f"- PR comments cache: {len(threads)} item(s)\n")
+    else:
+        dash_lines.append("- _No radar cache_\n")
+
+    # Needs Human unified at the bottom
+    needs_human_lines: list[str] = []
+    for e in active_emps:
+        if e.get("status") == "needs_human":
+            needs_human_lines.append(
+                f"- [{e['id']}] Employee `{e['title']}`: {e.get('lastProgress') or 'needs human'}\n"
+            )
+    for it in open_list:
+        if it.get("kind") == "decision":
+            needs_human_lines.append(f"- [{it['id']}] Decision: **{it['title']}**\n")
+    for item in (pr_data.get("needsHuman") or []):
+        if isinstance(item, dict):
+            needs_human_lines.append(
+                f"- [PR] {item.get('summary') or item.get('key') or 'PR item'}\n"
+            )
+
+    dash_lines.append("\n## Needs Human\n")
+    if needs_human_lines:
+        dash_lines.extend(needs_human_lines)
+    else:
+        dash_lines.append("- _None_\n")
+    return "".join(dash_lines)
+
+
 def render_views(
     root: str,
     *,
@@ -783,96 +1138,16 @@ def render_views(
     else:
         task_lines.append("- _None_\n")
 
-    # --- EMPLOYEES.md ---
-    active_emps = sorted(
-        [e for e in employees if e.get("status") not in EMPLOYEE_TERMINAL_STATUSES],
-        key=lambda e: str(e.get("id") or ""),
-    )
-    closed_emps = sorted(
-        [e for e in employees if e.get("status") in EMPLOYEE_TERMINAL_STATUSES],
-        key=lambda e: str(e.get("id") or ""),
-    )
-
-    emp_lines = ["# Employees\n", "\n## Active\n"]
-    if active_emps:
-        for e in active_emps:
-            branch = f" (`{e['branch']}`)" if e.get("branch") else ""
-            prog = f" — {e['lastProgress']}" if e.get("lastProgress") else ""
-            emp_lines.append(
-                f"- [{e['id']}] `{e['status']}` **{e['title']}** ({e.get('agent') or 'agent'}){branch}{prog}\n"
-            )
-    else:
-        emp_lines.append("- _None_\n")
-
-    emp_lines.append("\n## Closed\n")
-    if closed_emps:
-        for e in closed_emps:
-            emp_lines.append(f"- [{e['id']}] `{e['status']}` {e['title']}\n")
-    else:
-        emp_lines.append("- _None_\n")
-
-    # --- DASHBOARD.md ---
-    dash_lines = ["# Secretary Dashboard\n", "\n## Due Reminders & Tasks\n"]
-    if due_items:
-        for it in due_items:
-            dash_lines.append(
-                f"- [{it['id']}] [{it['priority']}] **{it['title']}** (due `{it.get('dueAt') or it.get('snoozeUntil')}`)\n"
-            )
-    else:
-        dash_lines.append("- _No due items_\n")
-
-    dash_lines.append("\n## Inbox Backlog\n")
-    if inbox_files:
-        for name in inbox_files:
-            dash_lines.append(f"- `inbox/{name}`\n")
-    else:
-        dash_lines.append("- _Empty_\n")
-
-    dash_lines.append("\n## Active Employees\n")
-    if active_emps:
-        for e in active_emps:
-            dash_lines.append(f"- [{e['id']}] `{e['status']}` **{e['title']}**\n")
-    else:
-        dash_lines.append("- _No active employees_\n")
-
-    dash_lines.append("\n## External Radar\n")
-    radar_data = ext["radar"]
-    pr_data = ext["prComments"]
-    if radar_data or pr_data:
-        if radar_data:
-            prs = radar_data.get("prs") or []
-            issues = radar_data.get("linearIssues") or []
-            dash_lines.append(
-                f"- Radar cache: {len(prs)} PR(s), {len(issues)} Linear issue(s)\n"
-            )
-        if pr_data:
-            threads = pr_data.get("items") or pr_data.get("threads") or []
-            dash_lines.append(f"- PR comments cache: {len(threads)} item(s)\n")
-    else:
-        dash_lines.append("- _No radar cache_\n")
-
-    # Needs Human unified at the bottom
-    needs_human_lines: list[str] = []
-    for e in active_emps:
-        if e.get("status") == "needs_human":
-            needs_human_lines.append(f"- [{e['id']}] Employee `{e['title']}`: {e.get('lastProgress') or 'needs human'}\n")
-    for it in open_items:
-        if it.get("kind") == "decision":
-            needs_human_lines.append(f"- [{it['id']}] Decision: **{it['title']}**\n")
-    for item in (pr_data.get("needsHuman") or []):
-        if isinstance(item, dict):
-            needs_human_lines.append(f"- [PR] {item.get('summary') or item.get('key') or 'PR item'}\n")
-
-    dash_lines.append("\n## Needs Human\n")
-    if needs_human_lines:
-        dash_lines.extend(needs_human_lines)
-    else:
-        dash_lines.append("- _None_\n")
-
     rendered = {
-        "DASHBOARD.md": "".join(dash_lines),
+        "DASHBOARD.md": render_dashboard_markdown(
+            due_items=due_items,
+            inbox_files=inbox_files,
+            employees=employees,
+            open_items=open_items,
+            radar_summary=ext,
+        ),
         "TASKS.md": "".join(task_lines),
-        "EMPLOYEES.md": "".join(emp_lines),
+        "EMPLOYEES.md": render_employees_markdown(employees),
     }
     for filename, content in rendered.items():
         _atomic_write_text(os.path.join(abs_root, filename), content)
@@ -889,9 +1164,10 @@ def tidy_workbench(
     if now_epoch is None:
         raise ValueError(f"Invalid now_iso: {now_iso!r}")
 
-    cfg, cfg_warns = load_json_safe(
+    raw_cfg, cfg_warns = load_json_safe(
         _sec_path(abs_root, WORKBENCH_CONFIG), default_workbench_config
     )
+    cfg = _normalize_workbench_config(raw_cfg)
     archive_days = int(cfg.get("archiveAfterDays", 14))
     archive_cutoff = now_epoch - archive_days * 86400
 

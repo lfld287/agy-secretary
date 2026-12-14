@@ -18,6 +18,13 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_dispatcher.py",
+        "timeout": 10
+      }
     ]
   }
 }

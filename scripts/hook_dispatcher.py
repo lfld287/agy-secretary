@@ -21,6 +21,26 @@ _WORKBENCH_CONFIG = "workbench.json"
 _LEDGER_FILE = "ledger.json"
 _RENDERED_VIEWS = frozenset({"DASHBOARD.md", "TASKS.md", "EMPLOYEES.md"})
 
+_EMP_ENV_KEYS = ("AGY_SECRETARY_ID", "AGY_SECRETARY_GENERATION", "AGY_SECRETARY_ROOT")
+_EMP_MAIL_WAKE_MSG = (
+    "[agy-secretary] 信箱有待领新信件，请运行本插件的 secretaryctl.py mail claim 查看并处理。"
+)
+_SECRETARY_MAIL_WAKE_MSG = (
+    "[agy-secretary] 秘书信箱有员工新回信，请运行本插件的 secretaryctl.py mail claim 查看并处理。"
+)
+_EMP_STOP_MAIL_REASON = "信箱刚收到新信件，请先运行本插件的 secretaryctl.py mail claim 查看并处理。"
+_EMP_STOP_WATCH_REASON = (
+    "结束等待前请使用 run_command(WaitMsBeforeAsync=500, IsDaemon=false) "
+    "运行本插件的 secretaryctl.py mail watch 挂起一次性信箱监听，以便后续零敲键唤醒。"
+)
+_SECRETARY_STOP_MAIL_REASON = "员工刚回信，请先运行本插件的 secretaryctl.py mail claim 查看。"
+
+_GIT_WORKTREE_WRITE_SUBS = frozenset({"add", "remove", "prune", "move", "lock", "unlock", "repair"})
+_REX_VALUE_OPTS = frozenset(
+    {"-s", "--session", "--socket", "-S", "--server", "-C", "--client", "--timeout", "--color"}
+)
+_REX_ASK_SUBS = frozenset({"send", "send-key", "run"})
+
 _GIT_VALUE_OPTS = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path"}
 )
@@ -198,6 +218,10 @@ def _load_active_session(path: str, conv_id: str, *, entering: bool = False) -> 
         due = buckets["urgent_due"]
         if not isinstance(due, dict) or not all(isinstance(due.get(k), str) for k in ("ts", "hash")):
             return None
+    if "lastSeenMailSeq" in data:
+        mail_seq = data["lastSeenMailSeq"]
+        if type(mail_seq) is not int or mail_seq < 0:
+            return None
     return data
 
 
@@ -296,7 +320,7 @@ def _check_write_path(
             }
         if parts[0] in _FREE_WRITE_DIRS and len(parts) >= 2:
             return {"decision": "allow"}
-        if len(parts) == 1 and rel not in ("archive", *_FREE_WRITE_DIRS):
+        if len(parts) == 1 and rel not in ("archive", "worktrees", *_FREE_WRITE_DIRS):
             import workbench
 
             if workbench._find_enclosing_git(wb_real) is None:
@@ -737,6 +761,36 @@ def _check_git(tokens: list[str]) -> dict[str, str] | None:
         sub2 = next((a for a in rest if not a.startswith("-")), None)
         if sub2 is None or sub2 in _GIT_STASH_WRITE_SUBS:
             return {"decision": "deny", "reason": "秘书模式禁止 Git stash 写操作。"}
+    if sub == "worktree":
+        sub2 = next((a for a in rest if not a.startswith("-")), None)
+        if sub2 in _GIT_WORKTREE_WRITE_SUBS:
+            return {"decision": "deny", "reason": f"秘书模式禁止 Git worktree 写操作：git worktree {sub2}。"}
+    return None
+
+
+def _check_rex(tokens: list[str]) -> dict[str, str] | None:
+    i = 1
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in _REX_VALUE_OPTS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= n:
+        return None
+    sub = tokens[i]
+    if sub in _REX_ASK_SUBS:
+        return {
+            "decision": "ask",
+            "reason": f"秘书模式直接调用 rex {sub} 属于交互写入/启动操作，请改用 secretaryctl.py 或人工确认。",
+        }
     return None
 
 
@@ -863,6 +917,12 @@ def _check_segment(
         git_res = _check_git(tokens)
         if git_res is not None:
             return git_res, cwd
+        return {"decision": "allow"}, cwd
+
+    if cmd_base == "rex":
+        rex_res = _check_rex(tokens)
+        if rex_res is not None:
+            return rex_res, cwd
         return {"decision": "allow"}, cwd
 
     if cmd_base in ("pytest", "py.test") or cmd_base in _BUILD_TOOLS:
@@ -1143,9 +1203,280 @@ def _evaluate_urgent_l1(
     return msg, True
 
 
+def _resolve_app_data_dir(payload: dict[str, Any] | None = None) -> str:
+    env_dir = os.environ.get("AGY_APP_DATA_DIR", "").strip()
+    if env_dir:
+        return os.path.abspath(os.path.expanduser(env_dir))
+    if isinstance(payload, dict):
+        art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
+        if art_dir:
+            abs_art = os.path.abspath(art_dir)
+            parent = os.path.dirname(abs_art)
+            if os.path.basename(parent) == "brain":
+                return os.path.dirname(parent)
+    return os.path.expanduser("~/.gemini/antigravity-cli")
+
+
+def _conv_in_swarm_members(conv_id: str, data: Any) -> bool:
+    if isinstance(data, dict):
+        members = data.get("members")
+        if isinstance(members, (list, dict)):
+            return _conv_in_swarm_members(conv_id, members)
+        for name, entry in data.items():
+            if name == "coordinator":
+                continue
+            if isinstance(entry, str) and entry == conv_id:
+                return True
+            if isinstance(entry, dict):
+                if entry.get("name") == "coordinator" or entry.get("role") == "coordinator":
+                    continue
+                for key in ("conversationId", "conversation_id", "id"):
+                    if entry.get(key) == conv_id:
+                        return True
+    elif isinstance(data, list):
+        for entry in data:
+            if isinstance(entry, str) and entry == conv_id:
+                return True
+            if isinstance(entry, dict):
+                if entry.get("name") == "coordinator" or entry.get("role") == "coordinator":
+                    continue
+                for key in ("conversationId", "conversation_id", "id"):
+                    if entry.get(key) == conv_id:
+                        return True
+    return False
+
+
+def _is_subagent_conversation(conv_id: str, payload: dict[str, Any] | None = None) -> bool:
+    app_dir = _resolve_app_data_dir(payload)
+    if not app_dir or not os.path.isdir(app_dir):
+        return False
+
+    db_path = os.path.join(app_dir, "conversation_summaries.db")
+    if os.path.isfile(db_path):
+        try:
+            import sqlite3
+
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            try:
+                try:
+                    cur = con.execute(
+                        "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                        (conv_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is not None and str(row[0] or "").strip():
+                        return True
+                except sqlite3.Error:
+                    pass
+                try:
+                    cur = con.execute(
+                        "SELECT parent_id FROM conversation_parents WHERE conversation_id = ? LIMIT 1",
+                        (conv_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is not None and str(row[0] or "").strip():
+                        return True
+                except sqlite3.Error:
+                    pass
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    brain_dir = os.path.join(app_dir, "brain")
+    if os.path.isdir(brain_dir):
+        try:
+            with os.scandir(brain_dir) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    members_path = os.path.join(entry.path, ".system_generated", "swarm", "members.json")
+                    if not os.path.isfile(members_path):
+                        continue
+                    try:
+                        with open(members_path, encoding="utf-8") as fh:
+                            data = json.load(fh)
+                    except (OSError, ValueError):
+                        continue
+                    if _conv_in_swarm_members(conv_id, data):
+                        return True
+        except OSError:
+            pass
+
+    return False
+
+
+def _handle_employee_hook(event: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Hard-isolated employee branch. Never reads or writes secretary_session.json."""
+    if event == "PreToolUse":
+        return {}
+
+    conv_id = payload.get("conversationId")
+    if not isinstance(conv_id, str) or not conv_id or conv_id != conv_id.strip() or not conv_id.isprintable():
+        return {}
+
+    import mailbox
+
+    try:
+        caller = mailbox.detect_caller_env(os.environ)
+    except mailbox.MailboxAuthError:
+        return {}
+    if caller.get("role") != "employee":
+        return {}
+
+    state_dir = str(caller["root"])
+    emp_id = str(caller["id"])
+    emp_gen = str(caller["generation"])
+    cwd = str(payload.get("cwd") or "")
+
+    if event == "PreInvocation":
+        invocation_num = payload.get("invocationNum")
+        if type(invocation_num) is not int or invocation_num < 0:
+            return {}
+
+        if invocation_num == 0:
+            text = str(payload.get("lastUserInput") or "").strip()
+            command = text.splitlines()[0] if text else ""
+            if _ENTER_CMD_RE.match(command) or _EXIT_CMD_RE.match(command):
+                return _inject("当前为员工会话，禁止激活秘书模式。")
+
+        if _is_subagent_conversation(conv_id, payload):
+            return {}
+
+        try:
+            bind_res = mailbox.bind_coordinator_conversation(state_dir, emp_id, emp_gen, conv_id)
+        except mailbox.MailboxError:
+            return {}
+        if not bind_res.get("isCoordinator"):
+            return {}
+
+        try:
+            notify = mailbox.read_notify_seq(state_dir)
+        except mailbox.MailboxError:
+            return {}
+        if not isinstance(notify, dict):
+            return {}
+        dirty = notify.get("dirtyTargets")
+        if not isinstance(dirty, dict):
+            return {}
+        target_seq = dirty.get(emp_id, 0)
+        if type(target_seq) is not int or target_seq <= 0:
+            return {}
+
+        try:
+            wake_res = mailbox.wake_mailbox(
+                state_dir,
+                caller_env=os.environ,
+                caller_cwd=cwd or None,
+                conversation_id=conv_id,
+            )
+        except mailbox.MailboxError:
+            return {}
+        if wake_res.get("wake"):
+            return _inject(_EMP_MAIL_WAKE_MSG)
+        return {}
+
+    if event == "Stop":
+        if payload.get("terminationReason") != "NO_TOOL_CALL" or bool(payload.get("continuationActive")):
+            return {}
+        if _is_subagent_conversation(conv_id, payload):
+            return {}
+        try:
+            bind_res = mailbox.bind_coordinator_conversation(state_dir, emp_id, emp_gen, conv_id)
+        except mailbox.MailboxError:
+            return {}
+        if not bind_res.get("isCoordinator"):
+            return {}
+
+        try:
+            wake_res = mailbox.wake_mailbox(
+                state_dir,
+                caller_env=os.environ,
+                caller_cwd=cwd or None,
+                conversation_id=conv_id,
+            )
+        except mailbox.MailboxError:
+            return {}
+        if wake_res.get("wake"):
+            return {"decision": "continue", "reason": _EMP_STOP_MAIL_REASON}
+
+        if payload.get("fullyIdle") is True and wake_res.get("endpointStatus") == "registered":
+            try:
+                watcher = mailbox.is_watcher_active(state_dir, emp_id)
+            except mailbox.MailboxError:
+                return {}
+            if not watcher.get("active"):
+                return {"decision": "continue", "reason": _EMP_STOP_WATCH_REASON}
+        return {}
+
+    return {}
+
+
+def _secretary_state_dir(session: dict[str, Any]) -> str:
+    root = _bound_root(session.get("workbenchRoot"))
+    if root:
+        return os.path.join(root, _SECRETARY_DIR)
+    import state_store
+
+    return state_store.resolve_default_state_dir()
+
+
+def _check_secretary_mail(
+    session: dict[str, Any], payload: dict[str, Any]
+) -> tuple[str | None, bool]:
+    import mailbox
+
+    state_dir = _secretary_state_dir(session)
+    try:
+        notify = mailbox.read_notify_seq(state_dir)
+    except mailbox.MailboxError:
+        return None, False
+    if not isinstance(notify, dict):
+        return None, False
+    dirty = notify.get("dirtyTargets")
+    if not isinstance(dirty, dict):
+        return None, False
+    target_seq = dirty.get("secretary", 0)
+    if type(target_seq) is not int or target_seq <= 0:
+        return None, False
+    last_seen = session.get("lastSeenMailSeq", 0)
+    if type(last_seen) is not int or last_seen < 0:
+        last_seen = 0
+    if target_seq <= last_seen:
+        return None, False
+
+    cwd = str(payload.get("cwd") or "")
+    conv_id = str(payload.get("conversationId") or "")
+    try:
+        wake_res = mailbox.wake_mailbox(
+            state_dir,
+            actor="secretary",
+            caller_env=os.environ,
+            caller_cwd=cwd or None,
+            conversation_id=conv_id or None,
+        )
+    except mailbox.MailboxError:
+        return None, False
+    session["lastSeenMailSeq"] = target_seq
+    if wake_res.get("wake"):
+        return _SECRETARY_MAIL_WAKE_MSG, True
+    return None, True
+
+
 def _handle_pre_invocation(payload: dict[str, Any], session_path: str, now_ts: float) -> dict[str, Any]:
     invocation_num = payload.get("invocationNum")
-    if type(invocation_num) is not int or invocation_num != 0:
+    if type(invocation_num) is not int or invocation_num < 0:
+        return {}
+
+    if invocation_num > 0:
+        session = _load_active_session(session_path, payload["conversationId"], entering=False)
+        if session is None:
+            return {}
+        mail_msg, mail_dirty = _check_secretary_mail(session, payload)
+        if mail_dirty:
+            _save_session(session_path, session)
+        if mail_msg:
+            return _inject(mail_msg)
         return {}
 
     text = str(payload.get("lastUserInput") or "").strip()
@@ -1180,6 +1511,7 @@ def _handle_pre_invocation(payload: dict[str, Any], session_path: str, now_ts: f
     if changed:
         session["workbenchRoot"] = root
         session["injectedBuckets"] = {}
+        session.pop("lastSeenMailSeq", None)
 
     message = _role_text(root)
     dirty = changed or steps != prev_max
@@ -1200,9 +1532,28 @@ def _handle_pre_invocation(payload: dict[str, Any], session_path: str, now_ts: f
         if l1_msg:
             message += "\n" + l1_msg
 
+    mail_msg, mail_dirty = _check_secretary_mail(session, payload)
+    dirty = dirty or mail_dirty
+    if mail_msg:
+        message += "\n" + mail_msg
+
     if dirty:
         _save_session(session_path, session)
     return _inject(message)
+
+
+def _handle_stop(payload: dict[str, Any], session_path: str) -> dict[str, Any]:
+    if payload.get("terminationReason") != "NO_TOOL_CALL" or bool(payload.get("continuationActive")):
+        return {}
+    session = _load_active_session(session_path, payload["conversationId"])
+    if session is None:
+        return {}
+    mail_msg, mail_dirty = _check_secretary_mail(session, payload)
+    if mail_dirty:
+        _save_session(session_path, session)
+    if mail_msg:
+        return {"decision": "continue", "reason": _SECRETARY_STOP_MAIL_REASON}
+    return {}
 
 
 def _handle_pre_tool_use(payload: dict[str, Any], session_path: str) -> dict[str, Any]:
@@ -1235,8 +1586,12 @@ def _handle_pre_tool_use(payload: dict[str, Any], session_path: str) -> dict[str
 def dispatch_hook(payload: dict[str, Any], now_ts: float | None = None) -> dict[str, Any]:
     """Dispatch a single AGY lifecycle hook event and return strict camelCase output."""
     event = str(payload.get("hookEventName") or "")
-    if event not in ("PreInvocation", "PreToolUse"):
+    if event not in ("PreInvocation", "PreToolUse", "Stop"):
         return {}
+
+    # Employee-side hard isolation: highest priority before any secretary session logic.
+    if any(k in os.environ for k in _EMP_ENV_KEYS):
+        return _handle_employee_hook(event, payload)
 
     conv_id = payload.get("conversationId")
     if not isinstance(conv_id, str) or not conv_id or conv_id != conv_id.strip() or not conv_id.isprintable():
@@ -1245,6 +1600,8 @@ def dispatch_hook(payload: dict[str, Any], now_ts: float | None = None) -> dict[
     session_path = _session_file_path(payload)
     if event == "PreToolUse":
         return _handle_pre_tool_use(payload, session_path)
+    if event == "Stop":
+        return _handle_stop(payload, session_path)
 
     import time
 

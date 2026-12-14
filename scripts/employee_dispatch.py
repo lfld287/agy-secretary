@@ -1,38 +1,42 @@
-"""Safe Orca + Swarm scenario-based employee dispatcher and callback status updater."""
+"""Safe Rex + Git Worktrees + agy<->agy mailbox scenario-based employee dispatcher."""
 
 from __future__ import annotations
 
 import hashlib
-import json
+import inspect
 import os
 import re
-import sys
 import subprocess
-from typing import Any, Callable
+import sys
+from typing import Any, Callable, Mapping
 
 try:
     from dispatch_briefs import (
         DISPATCH_TASKS,
+        EMPLOYEE_PROTOCOL_RELPATH,
+        FIXED_REX_WAKE_MESSAGE,
         build_swarm_launch_opener,
         build_task_brief,
+        default_grants_for_task,
+        format_agy_bootstrap_prompt,
         format_employee_prompt,
         parse_pr_spec,
         select_actionable_comments,
     )
+    import git_worktrees
     from github_pr import collect_github_prs
-    from orca_runtime import (
-        collect_agy_state,
-        collect_orca_state,
-        resolve_worktree_agent_state,
-    )
+    import mailbox
     from pr_comments import sync_pr_comments
     from radar import reconcile_prs_and_worktrees
-    from state_store import utc_now_iso
+    import rex_runtime
+    from state_store import read_json_strict, utc_now_iso
     from workbench import (
         EMPLOYEE_ACTIVE_STATUSES,
         EMPLOYEE_TERMINAL_STATUSES,
         WorkbenchContext,
+        default_workbench_config,
         list_employees,
+        load_workbench_config,
         require_workbench,
         resolve_workbench,
         upsert_employee,
@@ -40,26 +44,30 @@ try:
 except ImportError:  # pragma: no cover
     from .dispatch_briefs import (
         DISPATCH_TASKS,
+        EMPLOYEE_PROTOCOL_RELPATH,
+        FIXED_REX_WAKE_MESSAGE,
         build_swarm_launch_opener,
         build_task_brief,
+        default_grants_for_task,
+        format_agy_bootstrap_prompt,
         format_employee_prompt,
         parse_pr_spec,
         select_actionable_comments,
     )
+    from . import git_worktrees
     from .github_pr import collect_github_prs
-    from .orca_runtime import (
-        collect_agy_state,
-        collect_orca_state,
-        resolve_worktree_agent_state,
-    )
+    from . import mailbox
     from .pr_comments import sync_pr_comments
     from .radar import reconcile_prs_and_worktrees
-    from .state_store import utc_now_iso
+    from . import rex_runtime
+    from .state_store import read_json_strict, utc_now_iso
     from .workbench import (
         EMPLOYEE_ACTIVE_STATUSES,
         EMPLOYEE_TERMINAL_STATUSES,
         WorkbenchContext,
+        default_workbench_config,
         list_employees,
+        load_workbench_config,
         require_workbench,
         resolve_workbench,
         upsert_employee,
@@ -67,15 +75,28 @@ except ImportError:  # pragma: no cover
 
 EXIT_OK = 0
 EXIT_ERROR = 1
-EXIT_BAD_ARGS = 2
+EXIT_USAGE = 2
+EXIT_BAD_ARGS = EXIT_USAGE
 EXIT_NEEDS_HUMAN = 3
 EXIT_SKIP_BUSY = 4
 
 SUPPORTED_AGENTS = ("antigravity", "codex", "claude")
-_WORKING_STATES = frozenset({"running", "working", "busy", "in_progress", "active"})
+_AGENT_ALIASES = {
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "codex": "codex",
+    "claude": "claude",
+}
 _MAIN_BRANCHES = frozenset({"main", "master"})
 _PR_REQUIRED_TASKS = frozenset({"check-comments", "review-pr", "fix-ci", "fix-conflict"})
-_OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def normalize_agent(agent: str | None) -> str | None:
+    """Normalize supported agent names (maps 'agy' -> 'antigravity')."""
+    if not isinstance(agent, str):
+        return None
+    return _AGENT_ALIASES.get(agent.strip().lower())
 
 
 def default_runner(
@@ -105,36 +126,44 @@ def default_runner(
 def _compat_collector_runner(
     runner: Callable[..., tuple[int, str, str]],
 ) -> Callable[..., tuple[int, str, str]]:
-    """Adapt a custom runner so collector calls passing cwd= work even if runner omits cwd."""
+    """Adapt a custom runner so collector calls passing cwd=/input_text= work with simpler fakes."""
 
     def _wrapped(
         cmd: list[str],
         cwd: str | None = None,
         timeout: int = 15,
+        input_text: str | None = None,
     ) -> tuple[int, str, str]:
+        kwargs: dict[str, Any] = {"timeout": timeout}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        if input_text is not None:
+            kwargs["input_text"] = input_text
         try:
-            return runner(cmd, cwd=cwd, timeout=timeout)
+            return runner(cmd, **kwargs)
         except TypeError:
+            if cwd is not None:
+                kwargs.pop("cwd", None)
+                try:
+                    return runner(cmd, **kwargs)
+                except TypeError:
+                    pass
             return runner(cmd, timeout=timeout)
 
     return _wrapped
 
 
-def _call_gh_collector(
-    gh_collector: Callable[..., dict[str, Any]],
-    *,
-    scope: str,
-    repo: str | None,
-    fetch_required_checks: bool,
-) -> dict[str, Any]:
+def _call_injectable(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke an injectable callable passing only accepted keyword arguments."""
     try:
-        return gh_collector(
-            scope=scope,
-            repo=repo,
-            fetch_required_checks=fetch_required_checks,
-        )
-    except TypeError:
-        return gh_collector()
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(*args, **kwargs)
+        accepted = {k: v for k, v in kwargs.items() if k in params}
+        return fn(*args, **accepted)
+    except (TypeError, ValueError):
+        return fn(*args)
 
 
 def _ensure_ctx(ctx: WorkbenchContext | str | None) -> WorkbenchContext:
@@ -143,72 +172,18 @@ def _ensure_ctx(ctx: WorkbenchContext | str | None) -> WorkbenchContext:
     return resolve_workbench(ctx)
 
 
+def _load_config(ctx: WorkbenchContext) -> dict[str, Any]:
+    if ctx.has_workbench and ctx.root:
+        return load_workbench_config(ctx.root)
+    return default_workbench_config()
+
+
 def _read_instruction_file(instruction_file: str) -> str:
     if instruction_file == "-":
         return sys.stdin.read()
     path = os.path.expanduser(instruction_file)
     with open(path, "r", encoding="utf-8") as fh:
         return fh.read()
-
-
-def _resolve_worktree_name(
-    worktree_name: str | None,
-    branch: str | None,
-    title: str,
-) -> str:
-    if worktree_name and worktree_name.strip():
-        return worktree_name.strip()
-    raw = (branch or "").strip() or (title or "").strip()
-    slug = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")[:48].strip("-")
-    if slug:
-        return slug
-    digest = hashlib.sha1((raw or "task").encode("utf-8")).hexdigest()[:8]
-    return f"task-{digest}"
-
-
-def _build_repo_create_args(repo: str) -> list[str]:
-    sel = repo.strip()
-    if sel.startswith(("github:", "gitlab:")):
-        return ["--project", sel]
-    if not sel.startswith(".") and _OWNER_REPO_RE.fullmatch(sel):
-        return ["--project", f"github:{sel}"]
-    return ["--repo", sel]
-
-
-def _call_runner(
-    runner: Callable[..., tuple[int, str, str]],
-    cmd: list[str],
-    input_text: str | None = None,
-    timeout: int = 30,
-) -> tuple[int, str, str]:
-    try:
-        return runner(cmd, input_text=input_text, timeout=timeout)
-    except TypeError:
-        return runner(cmd, timeout=timeout)
-
-
-def _parse_json_output(out: str) -> Any:
-    text = (out or "").strip()
-    if not text:
-        return None
-    try:
-        return json.loads(text)
-    except (ValueError, TypeError):
-        return None
-
-
-def _is_busy_dispatch_error(out: str, err: str) -> bool:
-    combined = f"{err}\n{out}".lower()
-    return (
-        "recipient_delivery_held" in combined
-        or "delivery_held" in combined
-        or "busy" in combined
-    )
-
-
-def _is_no_sender_terminal_error(out: str, err: str) -> bool:
-    combined = f"{out}\n{err}".lower()
-    return "no_active_sender_terminal" in combined
 
 
 def _strip_refs_heads(branch: Any) -> str:
@@ -253,6 +228,97 @@ def _is_main_branch_worktree(
     return branch in defaults
 
 
+def _directory_identity_safe(path: str | None) -> str | None:
+    if not isinstance(path, str) or not path.strip():
+        return None
+    try:
+        st = os.stat(path)
+        return f"{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return None
+
+
+def _paths_match(path_a: str | None, path_b: str | None) -> bool:
+    if not isinstance(path_a, str) or not path_a.strip():
+        return False
+    if not isinstance(path_b, str) or not path_b.strip():
+        return False
+    try:
+        if os.path.exists(path_a) and os.path.exists(path_b):
+            return os.path.samefile(path_a, path_b)
+    except OSError:
+        pass
+    return os.path.realpath(path_a) == os.path.realpath(path_b)
+
+
+def _is_valid_registered_endpoint(
+    ep: dict[str, Any] | None,
+    wt: dict[str, Any] | None,
+) -> bool:
+    if not isinstance(ep, dict) or not isinstance(wt, dict):
+        return False
+    if ep.get("status") != "registered":
+        return False
+    addr = ep.get("address")
+    if not isinstance(addr, str) or not addr.strip():
+        return False
+    ep_agent = normalize_agent(str(ep.get("agent") or "antigravity"))
+    if ep_agent != "antigravity":
+        return False
+
+    wt_path = wt.get("path")
+    ep_path = ep.get("worktreePath")
+    wt_dir_id = wt.get("directoryIdentity") or _directory_identity_safe(wt_path)
+    ep_dir_id = ep.get("directoryIdentity")
+    if wt_dir_id and ep_dir_id:
+        if str(wt_dir_id) != str(ep_dir_id):
+            return False
+    elif ep_path and wt_path:
+        if not _paths_match(str(ep_path), str(wt_path)):
+            return False
+    else:
+        return False
+    return True
+
+
+def _load_registered_endpoints(state_dir: str, *, dry_run: bool) -> list[dict[str, Any]]:
+    """Read registered mailbox endpoints without creating files/locks when mailbox does not exist."""
+    mailbox_file = os.path.join(os.path.abspath(state_dir), "mailbox", "mailbox.json")
+    if not os.path.isfile(mailbox_file):
+        return []
+    if dry_run:
+        try:
+            data = read_json_strict(mailbox_file)
+        except Exception:
+            return []
+        if not isinstance(data, dict) or not isinstance(data.get("endpoints"), dict):
+            return []
+        result = [
+            dict(ep)
+            for ep in data["endpoints"].values()
+            if isinstance(ep, dict) and ep.get("status") == "registered"
+        ]
+        result.sort(key=lambda e: str(e.get("registeredAt") or ""))
+        return result
+    try:
+        return mailbox.list_endpoints(state_dir, include_retired=False)
+    except Exception:
+        return []
+
+
+def _find_worktree_mailbox_endpoint(
+    wt: dict[str, Any] | None,
+    endpoints: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not isinstance(wt, dict) or not endpoints:
+        return None
+    matches = [ep for ep in endpoints if _is_valid_registered_endpoint(ep, wt)]
+    if not matches:
+        return None
+    matches.sort(key=lambda e: str(e.get("registeredAt") or ""))
+    return matches[-1]
+
+
 def select_worktree_dispatch_target(
     wt: dict[str, Any] | None,
     resolved_state: dict[str, Any] | None,
@@ -260,55 +326,44 @@ def select_worktree_dispatch_target(
     agent: str = "antigravity",
     allow_main_worktree: bool = False,
     link_mismatch: bool = False,
+    mailbox_endpoint: dict[str, Any] | None = None,
+    queue_if_busy: bool = False,
 ) -> tuple[str, str]:
-    """Route a worktree dispatch to needs_human, skip_busy, orchestration_send, or agent_launch."""
+    """Route a worktree dispatch to needs_human, skip_busy, mailbox_queue, mailbox_send, or rex_launch."""
     if link_mismatch:
         return ("needs_human", "link_mismatch")
     if not wt or not wt.get("path"):
         return ("needs_human", "missing_worktree")
+    if wt.get("isBare"):
+        return ("needs_human", "bare_worktree_not_allowed")
     if wt.get("isArchived"):
         return ("needs_human", "worktree_archived")
     if wt.get("isMainWorktree") and not allow_main_worktree:
         return ("needs_human", "main_worktree_not_allowed")
 
     state = resolved_state or {}
+    agent_status = str(state.get("agentStatus") or "none")
+    if agent_status in ("blocked", "error"):
+        return ("needs_human", "agent_blocked")
     if state.get("unaddressableLiveAgy"):
         return ("needs_human", "unaddressable_live_agy")
 
-    agent_status = str(state.get("agentStatus") or "none")
+    norm_agent = normalize_agent(agent) or agent
+    has_valid_ep = norm_agent == "antigravity" and _is_valid_registered_endpoint(mailbox_endpoint, wt)
+
     if agent_status in ("working", "unknown"):
+        if has_valid_ep and queue_if_busy:
+            assert mailbox_endpoint is not None
+            return ("mailbox_queue", str(mailbox_endpoint["address"]))
         return ("skip_busy", f"agent_{agent_status}")
 
-    if agent == "antigravity":
-        updated_by_addr: dict[str, str] = {}
-        for ag in wt.get("agents") or []:
-            if isinstance(ag, dict) and ag.get("address"):
-                updated_by_addr[str(ag["address"])] = str(ag.get("updatedAt") or "")
-
-        candidates: list[tuple[str, str]] = []
-        for term in state.get("addressableTerminals") or []:
-            if not isinstance(term, dict):
-                continue
-            addr = str(term.get("address") or "")
-            if not addr.startswith("term_") or not term.get("hasLivePty"):
-                continue
-            if not term.get("isSwarmPrompt"):
-                continue
-            term_agent = term.get("agentType")
-            if term_agent and term_agent != "antigravity":
-                continue
-            if str(term.get("state") or "").lower() in _WORKING_STATES:
-                continue
-            ts = str(term.get("updatedAt") or updated_by_addr.get(addr) or "")
-            candidates.append((ts, addr))
-
-        if candidates:
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            return ("orchestration_send", candidates[0][1])
+    if has_valid_ep:
+        assert mailbox_endpoint is not None
+        return ("mailbox_send", str(mailbox_endpoint["address"]))
 
     wt_id = wt.get("id")
     selector = f"id:{wt_id}" if wt_id else f"path:{wt['path']}"
-    return ("agent_launch", selector)
+    return ("rex_launch", selector)
 
 
 def _resolve_existing_worktree(
@@ -322,7 +377,7 @@ def _resolve_existing_worktree(
         target = sel[3:]
         matches = [w for w in worktrees if str(w.get("id") or "") == target]
     elif sel.startswith("path:"):
-        target = os.path.realpath(sel[5:])
+        target = os.path.realpath(os.path.expanduser(sel[5:]))
         matches = [
             w for w in worktrees
             if w.get("path") and os.path.realpath(str(w["path"])) == target
@@ -331,11 +386,12 @@ def _resolve_existing_worktree(
         target = sel[5:]
         matches = [w for w in worktrees if str(w.get("name") or "") == target]
     else:
+        sel_real = os.path.realpath(os.path.expanduser(sel))
         matches = [
             w for w in worktrees
             if str(w.get("id") or "") == sel
             or str(w.get("name") or "") == sel
-            or (w.get("path") and os.path.realpath(str(w["path"])) == os.path.realpath(sel))
+            or (w.get("path") and os.path.realpath(str(w["path"])) == sel_real)
         ]
 
     if repo_filter and len(matches) > 1:
@@ -343,6 +399,7 @@ def _resolve_existing_worktree(
         filtered = [
             w for w in matches
             if str(w.get("repoId") or "").lower() == rf
+            or str(w.get("githubRepo") or "").lower() == rf
             or any(rf in str(r).lower() for r in (w.get("remotes") or []))
         ]
         if filtered:
@@ -369,7 +426,7 @@ def _error_result(
         "status": status,
         "exitCode": exit_code,
         "error": error,
-        "warnings": warnings or [],
+        "warnings": list(warnings or []),
     }
     if reason:
         res["reason"] = reason
@@ -382,54 +439,248 @@ def _same_worktree(a: dict[str, Any], b: dict[str, Any]) -> bool:
         return str(a["id"]) == str(b["id"])
     pa, pb = a.get("path"), b.get("path")
     if pa and pb:
-        return os.path.realpath(str(pa)) == os.path.realpath(str(pb))
+        return _paths_match(str(pa), str(pb))
     return False
+
+
+def _sanitize_employee_for_output(emp: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(emp, dict):
+        return None
+    sanitized = dict(emp)
+    if sanitized.get("mailGeneration"):
+        sanitized["mailGeneration"] = "<redacted>"
+    return sanitized
+
+
+def _build_git_discovery_args(
+    ctx: WorkbenchContext,
+    cfg: dict[str, Any],
+    *,
+    rex_state: dict[str, Any] | None = None,
+    agy_state: dict[str, Any] | None = None,
+    extra_paths: list[str] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    git_cfg = cfg.get("git") if isinstance(cfg.get("git"), dict) else {}
+    explicit_repos = [str(p) for p in (git_cfg.get("repos") or []) if isinstance(p, str) and p.strip()]
+    repo_roots = [str(p) for p in (git_cfg.get("repoRoots") or []) if isinstance(p, str) and p.strip()]
+
+    seed_dirs: list[str] = []
+    seen: set[str] = set()
+
+    def _add_seed(raw: Any) -> None:
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        expanded = os.path.abspath(os.path.expanduser(raw.strip()))
+        if expanded not in seen and os.path.isdir(expanded):
+            seen.add(expanded)
+            seed_dirs.append(expanded)
+
+    _add_seed(ctx.cwd)
+    if ctx.root:
+        _add_seed(ctx.root)
+        _add_seed(os.path.join(ctx.root, "worktrees"))
+    _add_seed(git_cfg.get("worktreeBaseDir"))
+
+    for raw in extra_paths or []:
+        _add_seed(raw)
+
+    if isinstance(rex_state, dict):
+        for blk in rex_state.get("blocks") or []:
+            if isinstance(blk, dict):
+                _add_seed(blk.get("agentCwd"))
+
+    if isinstance(agy_state, dict):
+        for cwd_path in (agy_state.get("liveProcessesByCwd") or {}).keys():
+            _add_seed(cwd_path)
+
+    return seed_dirs, repo_roots, explicit_repos
+
+
+def _resolve_repo_for_new_worktree(
+    repo_spec: str,
+    *,
+    ctx: WorkbenchContext,
+    cfg: dict[str, Any],
+    git_collector: Callable[..., dict[str, Any]] | None,
+    warnings: list[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Resolve --repo (local path, repoId, or owner/repo) via git_worktrees discovery."""
+    sel = repo_spec.strip()
+    sel_no_id = sel[3:] if sel.startswith("id:") else sel
+    sel_nwo = sel.lower()
+    if sel_nwo.startswith("github:"):
+        sel_nwo = sel_nwo[len("github:") :]
+
+    expanded_path = os.path.abspath(os.path.expanduser(sel))
+    is_local_dir = os.path.isdir(expanded_path)
+    extra_explicit = [expanded_path] if is_local_dir else []
+
+    if git_collector is not None:
+        git_state = _call_injectable(
+            git_collector,
+            links_state_dir=ctx.state_dir,
+        )
+    else:
+        seed_dirs, repo_roots, explicit_repos = _build_git_discovery_args(
+            ctx, cfg, extra_paths=extra_explicit
+        )
+        git_state = git_worktrees.discover_git_worktrees(
+            seed_dirs=seed_dirs,
+            repo_roots=repo_roots,
+            explicit_repos=explicit_repos + extra_explicit,
+            links_state_dir=ctx.state_dir,
+        )
+    if isinstance(git_state, dict):
+        warnings.extend(git_state.get("warnings") or [])
+    repos = [r for r in ((git_state or {}).get("repos") or []) if isinstance(r, dict)]
+
+    matches: list[dict[str, Any]] = []
+    if is_local_dir:
+        sel_real = os.path.realpath(expanded_path)
+        matches = [
+            r for r in repos
+            if r.get("path") and os.path.realpath(str(r["path"])) == sel_real
+        ]
+        if not matches:
+            for wt in (git_state or {}).get("worktrees") or []:
+                if isinstance(wt, dict) and wt.get("path") and os.path.realpath(str(wt["path"])) == sel_real:
+                    rid = wt.get("repoId")
+                    matches = [r for r in repos if str(r.get("id") or "") == str(rid)]
+                    if matches:
+                        break
+    if not matches:
+        matches = [
+            r for r in repos
+            if str(r.get("id") or "") in (sel, sel_no_id)
+        ]
+    if not matches:
+        matches = [
+            r for r in repos
+            if str(r.get("githubRepo") or "").lower() == sel_nwo
+            or str(r.get("nameWithOwner") or "").lower() == sel_nwo
+            or any(str(rem).lower() == sel_nwo for rem in (r.get("remotes") or []))
+        ]
+    if not matches:
+        matches = [
+            r for r in repos
+            if str(r.get("name") or "") == sel
+        ]
+
+    if not matches:
+        return None, _error_result(
+            status="needs_human",
+            exit_code=EXIT_NEEDS_HUMAN,
+            reason="repo_not_found",
+            error=f"Unable to resolve local repository for {repo_spec!r}",
+            warnings=warnings,
+        )
+    if len(matches) > 1:
+        candidates = [str(r.get("path") or r.get("id") or "") for r in matches]
+        return None, _error_result(
+            status="needs_human",
+            exit_code=EXIT_NEEDS_HUMAN,
+            reason="ambiguous_repo",
+            error=f"Multiple local clones match {repo_spec!r}: {', '.join(candidates)}",
+            candidates=candidates,
+            warnings=warnings,
+        )
+    return matches[0], None
 
 
 def _resolve_target_from_pr_and_worktree(
     *,
+    ctx: WorkbenchContext,
+    cfg: dict[str, Any],
     task: str,
     pr_spec: str | None,
     worktree: str | None,
     repo: str | None,
     scope: str,
     runner: Callable[..., tuple[int, str, str]] | None,
-    orca_collector: Callable[..., dict[str, Any]] | None,
+    rex_collector: Callable[..., dict[str, Any]] | None,
+    git_collector: Callable[..., dict[str, Any]] | None,
     agy_collector: Callable[..., dict[str, Any]] | None,
-    gh_collector: Callable[..., dict[str, Any]] | None,
+    github_collector: Callable[..., dict[str, Any]] | None,
     warnings: list[str],
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]], dict[str, Any], str | None, dict[str, Any] | None]:
-    """Collect Orca/Agy/GitHub state, reconcile, and resolve (pr, wt, repos, agy_state, viewer_login, error_res)."""
+) -> tuple[
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    list[dict[str, Any]],
+    dict[str, Any],
+    dict[str, Any],
+    str | None,
+    dict[str, Any] | None,
+]:
+    """Collect Rex/AGY/Git/GitHub state, reconcile, and resolve target PR + worktree."""
     spec_repo: str | None = None
     spec_num: int | None = None
     if pr_spec:
         try:
             spec_repo, spec_num = parse_pr_spec(pr_spec)
         except ValueError as exc:
-            return None, None, [], {}, None, _error_result(
+            return None, None, [], {}, {}, None, _error_result(
                 status="error",
-                exit_code=EXIT_BAD_ARGS,
+                exit_code=EXIT_USAGE,
                 reason="invalid_pr_spec",
                 error=str(exc),
                 warnings=warnings,
             )
 
     collector_runner = _compat_collector_runner(runner) if runner is not None else None
-    orca_state = (
-        orca_collector()
-        if orca_collector
-        else (collect_orca_state(runner=collector_runner) if collector_runner else collect_orca_state())
+    rex_state = (
+        _call_injectable(rex_collector)
+        if rex_collector is not None
+        else (
+            rex_runtime.collect_rex_state(runner=collector_runner)
+            if collector_runner
+            else rex_runtime.collect_rex_state()
+        )
     )
     agy_state = (
-        agy_collector()
-        if agy_collector
-        else (collect_agy_state(runner=collector_runner) if collector_runner else collect_agy_state())
+        _call_injectable(agy_collector)
+        if agy_collector is not None
+        else (
+            rex_runtime.collect_agy_state(runner=collector_runner)
+            if collector_runner
+            else rex_runtime.collect_agy_state()
+        )
     )
-    warnings.extend(orca_state.get("warnings") or [])
-    warnings.extend(agy_state.get("warnings") or [])
+    if isinstance(rex_state, dict):
+        warnings.extend(rex_state.get("warnings") or [])
+    else:
+        rex_state = {}
+    if isinstance(agy_state, dict):
+        warnings.extend(agy_state.get("warnings") or [])
+    else:
+        agy_state = {}
 
-    orca_worktrees = orca_state.get("worktrees") or []
-    orca_repos = orca_state.get("repos") or []
+    extra_paths: list[str] = []
+    if worktree:
+        raw_wt = worktree[5:] if worktree.startswith("path:") else worktree
+        if os.path.isdir(os.path.expanduser(raw_wt)):
+            extra_paths.append(raw_wt)
+    if repo and os.path.isdir(os.path.expanduser(repo)):
+        extra_paths.append(repo)
+
+    if git_collector is not None:
+        git_state = _call_injectable(git_collector, links_state_dir=ctx.state_dir)
+    else:
+        seed_dirs, repo_roots, explicit_repos = _build_git_discovery_args(
+            ctx, cfg, rex_state=rex_state, agy_state=agy_state, extra_paths=extra_paths
+        )
+        git_state = git_worktrees.discover_git_worktrees(
+            seed_dirs=seed_dirs,
+            repo_roots=repo_roots,
+            explicit_repos=explicit_repos,
+            links_state_dir=ctx.state_dir,
+        )
+    if isinstance(git_state, dict):
+        warnings.extend(git_state.get("warnings") or [])
+    else:
+        git_state = {}
+
+    git_worktrees_list = git_state.get("worktrees") or []
+    git_repos = git_state.get("repos") or []
 
     skip_github = bool(worktree and not pr_spec and task in ("custom", "create-pr"))
     prs: list[dict[str, Any]] = []
@@ -437,17 +688,19 @@ def _resolve_target_from_pr_and_worktree(
     if not skip_github:
         effective_repo = repo or spec_repo
         fetch_checks = task == "fix-ci"
-        gh_res = _call_gh_collector(
-            gh_collector or collect_github_prs,
+        gh_fn = github_collector or collect_github_prs
+        gh_res = _call_injectable(
+            gh_fn,
             scope=scope,
             repo=effective_repo,
             fetch_required_checks=fetch_checks,
         )
-        warnings.extend(gh_res.get("warnings") or [])
-        prs = gh_res.get("prs") or []
-        viewer_login = gh_res.get("viewerLogin")
+        if isinstance(gh_res, dict):
+            warnings.extend(gh_res.get("warnings") or [])
+            prs = gh_res.get("prs") or []
+            viewer_login = gh_res.get("viewerLogin")
 
-    reconciled = reconcile_prs_and_worktrees(prs, orca_worktrees, repos=orca_repos)
+    reconciled = reconcile_prs_and_worktrees(prs, git_worktrees_list, repos=git_repos)
     reconciled_prs = reconciled["prs"]
 
     matched_pr: dict[str, Any] | None = None
@@ -464,7 +717,7 @@ def _resolve_target_from_pr_and_worktree(
             )
         ]
         if not pr_matches:
-            return None, None, orca_repos, agy_state, viewer_login, _error_result(
+            return None, None, git_repos, rex_state, agy_state, viewer_login, _error_result(
                 status="needs_human",
                 exit_code=EXIT_NEEDS_HUMAN,
                 reason="pr_not_found",
@@ -472,9 +725,9 @@ def _resolve_target_from_pr_and_worktree(
                 warnings=warnings,
             )
         if len(pr_matches) > 1:
-            return None, None, orca_repos, agy_state, viewer_login, _error_result(
+            return None, None, git_repos, rex_state, agy_state, viewer_login, _error_result(
                 status="error",
-                exit_code=EXIT_BAD_ARGS,
+                exit_code=EXIT_USAGE,
                 reason="ambiguous_pr",
                 error=f"Ambiguous PR spec {pr_spec!r}; specify owner/repo#num or --repo",
                 warnings=warnings,
@@ -482,21 +735,22 @@ def _resolve_target_from_pr_and_worktree(
         matched_pr = pr_matches[0]
         wt = matched_pr.get("worktree")
         if matched_pr.get("linkMismatch"):
-            return matched_pr, wt, orca_repos, agy_state, viewer_login, _error_result(
+            return matched_pr, wt, git_repos, rex_state, agy_state, viewer_login, _error_result(
                 status="needs_human",
                 exit_code=EXIT_NEEDS_HUMAN,
                 reason="link_mismatch",
-                error=f"PR {pr_spec} matched worktree by branch but linkedPR is missing/mismatched",
+                error=matched_pr.get("linkMismatchReason")
+                or f"PR {pr_spec} matched worktree by branch but linkedPR is conflicting/ambiguous",
                 pr=matched_pr,
                 worktree=wt,
                 warnings=warnings,
             )
     elif worktree:
-        wt, wt_err = _resolve_existing_worktree(worktree, orca_worktrees, repo_filter=repo)
+        wt, wt_err = _resolve_existing_worktree(worktree, git_worktrees_list, repo_filter=repo)
         if wt_err or wt is None:
-            return None, None, orca_repos, agy_state, viewer_login, _error_result(
+            return None, None, git_repos, rex_state, agy_state, viewer_login, _error_result(
                 status="error",
-                exit_code=EXIT_BAD_ARGS,
+                exit_code=EXIT_USAGE,
                 reason=wt_err or "worktree_not_found",
                 error=f"Unable to resolve worktree {worktree!r}: {wt_err}",
                 warnings=warnings,
@@ -508,17 +762,18 @@ def _resolve_target_from_pr_and_worktree(
                     matched_pr = p
                     break
             if matched_pr and matched_pr.get("linkMismatch"):
-                return matched_pr, wt, orca_repos, agy_state, viewer_login, _error_result(
+                return matched_pr, wt, git_repos, rex_state, agy_state, viewer_login, _error_result(
                     status="needs_human",
                     exit_code=EXIT_NEEDS_HUMAN,
                     reason="link_mismatch",
-                    error=f"Worktree {worktree!r} matched PR by branch but linkedPR is missing/mismatched",
+                    error=matched_pr.get("linkMismatchReason")
+                    or f"Worktree {worktree!r} matched PR with conflicting/ambiguous linkedPR",
                     pr=matched_pr,
                     worktree=wt,
                     warnings=warnings,
                 )
             if matched_pr is None and task in _PR_REQUIRED_TASKS:
-                return None, wt, orca_repos, agy_state, viewer_login, _error_result(
+                return None, wt, git_repos, rex_state, agy_state, viewer_login, _error_result(
                     status="needs_human",
                     exit_code=EXIT_NEEDS_HUMAN,
                     reason="no_linked_pr",
@@ -527,145 +782,7 @@ def _resolve_target_from_pr_and_worktree(
                     warnings=warnings,
                 )
 
-    return matched_pr, wt, orca_repos, agy_state, viewer_login, None
-
-
-def _execute_dispatch_command(
-    ctx: WorkbenchContext,
-    *,
-    runner_fn: Callable[..., tuple[int, str, str]],
-    cmd: list[str],
-    stdin_text: str | None,
-    prompt: str,
-    route_mode: str,
-    route_target: str,
-    emp_id: str | None,
-    extra: dict[str, Any],
-    warnings: list[str],
-) -> dict[str, Any]:
-    rc, out, err = _call_runner(runner_fn, cmd, input_text=stdin_text, timeout=30)
-    if rc == 0:
-        updated = (
-            upsert_employee(
-                ctx.root,
-                emp_id=emp_id,
-                status="dispatched",
-                last_progress=f"dispatched via {route_mode} ({route_target})",
-                last_checked_at=utc_now_iso(),
-            )
-            if ctx.has_workbench and ctx.root and emp_id
-            else None
-        )
-        return {
-            "ok": True,
-            "status": "dispatched",
-            "dryRun": False,
-            "exitCode": EXIT_OK,
-            "employee": updated,
-            "route": {"mode": route_mode, "target": route_target},
-            "cmd": cmd,
-            "response": _parse_json_output(out),
-            "warnings": warnings,
-            **extra,
-        }
-
-    if route_mode == "orchestration_send" and _is_busy_dispatch_error(out, err):
-        canceled = (
-            upsert_employee(
-                ctx.root,
-                emp_id=emp_id,
-                status="canceled",
-                last_progress="canceled: delivery_held",
-                last_checked_at=utc_now_iso(),
-            )
-            if ctx.has_workbench and ctx.root and emp_id
-            else None
-        )
-        return {
-            "ok": False,
-            "status": "skip_busy",
-            "dryRun": False,
-            "exitCode": EXIT_SKIP_BUSY,
-            "reason": "delivery_held",
-            "employee": canceled,
-            "route": {"mode": route_mode, "target": route_target},
-            "cmd": cmd,
-            "warnings": warnings,
-            **extra,
-        }
-
-    final_route: dict[str, Any] = {"mode": route_mode, "target": route_target}
-    final_cmd = cmd
-    final_rc, final_out, final_err = rc, out, err
-
-    if route_mode == "orchestration_send" and _is_no_sender_terminal_error(out, err):
-        fallback_cmd = [
-            "orca", "terminal", "send",
-            "--terminal", route_target,
-            "--text", prompt,
-            "--enter",
-            "--wait-submit", "10",
-            "--json",
-        ]
-        fb_rc, fb_out, fb_err = _call_runner(runner_fn, fallback_cmd, input_text=None, timeout=30)
-        final_route = {
-            "mode": "terminal_send",
-            "target": route_target,
-            "fallbackFrom": "orchestration_send",
-        }
-        final_cmd = fallback_cmd
-        if fb_rc == 0:
-            warnings.append("orchestration_send_fallback_to_terminal_send: no_active_sender_terminal")
-            updated = (
-                upsert_employee(
-                    ctx.root,
-                    emp_id=emp_id,
-                    status="dispatched",
-                    last_progress=f"dispatched via terminal_send ({route_target})",
-                    last_checked_at=utc_now_iso(),
-                )
-                if ctx.has_workbench and ctx.root and emp_id
-                else None
-            )
-            return {
-                "ok": True,
-                "status": "dispatched",
-                "dryRun": False,
-                "exitCode": EXIT_OK,
-                "employee": updated,
-                "route": final_route,
-                "cmd": fallback_cmd,
-                "response": _parse_json_output(fb_out),
-                "warnings": warnings,
-                **extra,
-            }
-        final_rc, final_out, final_err = fb_rc, fb_out, fb_err
-
-    err_msg = (final_err or final_out or f"exit {final_rc}").strip()[:300]
-    updated = (
-        upsert_employee(
-            ctx.root,
-            emp_id=emp_id,
-            status="needs_human",
-            last_progress=f"dispatch error: {err_msg}",
-            last_checked_at=utc_now_iso(),
-        )
-        if ctx.has_workbench and ctx.root and emp_id
-        else None
-    )
-    return {
-        "ok": False,
-        "status": "needs_human",
-        "dryRun": False,
-        "exitCode": EXIT_NEEDS_HUMAN,
-        "reason": "dispatch_failed",
-        "error": err_msg,
-        "employee": updated,
-        "route": final_route,
-        "cmd": final_cmd,
-        "warnings": warnings,
-        **extra,
-    }
+    return matched_pr, wt, git_repos, rex_state, agy_state, viewer_login, None
 
 
 def dispatch_employee(
@@ -689,56 +806,108 @@ def dispatch_employee(
     links: list[str] | None = None,
     dry_run: bool = False,
     plugin_root: str | None = None,
+    grants: Mapping[str, Any] | None = None,
+    read_only: bool = False,
+    edit: bool | None = None,
+    commit: bool | None = None,
+    push: bool | None = None,
+    github_write: bool | None = None,
+    queue_if_busy: bool = False,
+    wake_rex: bool = False,
+    rex_session: str | None = None,
+    use_swarm: bool = True,
     runner: Callable[..., tuple[int, str, str]] | None = None,
-    orca_collector: Callable[..., dict[str, Any]] | None = None,
+    rex_collector: Callable[..., dict[str, Any]] | None = None,
+    git_collector: Callable[..., dict[str, Any]] | None = None,
     agy_collector: Callable[..., dict[str, Any]] | None = None,
+    github_collector: Callable[..., dict[str, Any]] | None = None,
     gh_collector: Callable[..., dict[str, Any]] | None = None,
+    rex_launcher: Callable[..., dict[str, Any]] | None = None,
+    rex_waker: Callable[..., dict[str, Any]] | None = None,
+    worktree_creator: Callable[..., dict[str, Any]] | None = None,
+    binary_resolver: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Plan or execute a scenario-based Orca+Swarm employee dispatch (executes by default)."""
+    """Plan or execute a Rex + Git Worktree + agy<->agy mailbox employee dispatch."""
     resolved_ctx = _ensure_ctx(ctx)
+    cfg = _load_config(resolved_ctx)
     warnings: list[str] = []
 
-    if agent not in SUPPORTED_AGENTS:
+    norm_agent = normalize_agent(agent)
+    if norm_agent is None:
         return _error_result(
             status="error",
-            exit_code=EXIT_BAD_ARGS,
+            exit_code=EXIT_USAGE,
             reason="unsupported_agent",
-            error=f"Unsupported agent {agent!r}; expected one of {SUPPORTED_AGENTS}",
+            error=f"Unsupported agent {agent!r}; expected one of {SUPPORTED_AGENTS} (or 'agy')",
         )
     if task not in DISPATCH_TASKS:
         return _error_result(
             status="error",
-            exit_code=EXIT_BAD_ARGS,
+            exit_code=EXIT_USAGE,
             reason="unsupported_task",
             error=f"Unsupported task {task!r}; expected one of {DISPATCH_TASKS}",
         )
     if task == "create-pr" and pr_spec:
         return _error_result(
             status="error",
-            exit_code=EXIT_BAD_ARGS,
+            exit_code=EXIT_USAGE,
             reason="create_pr_forbids_pr_spec",
             error="create-pr task cannot be used with --pr",
         )
     if sum(bool(x) for x in (pr_spec, worktree, new_worktree)) > 1:
         return _error_result(
             status="error",
-            exit_code=EXIT_BAD_ARGS,
+            exit_code=EXIT_USAGE,
             reason="conflicting_target",
             error="--pr, --worktree, and --new-worktree are mutually exclusive",
         )
     if new_worktree and task in _PR_REQUIRED_TASKS:
         return _error_result(
             status="error",
-            exit_code=EXIT_BAD_ARGS,
+            exit_code=EXIT_USAGE,
             reason="new_worktree_forbids_pr_task",
             error=f"Task {task!r} requires an existing PR and cannot be used with --new-worktree",
         )
     if not new_worktree and not pr_spec and not worktree:
         return _error_result(
             status="error",
-            exit_code=EXIT_BAD_ARGS,
+            exit_code=EXIT_USAGE,
             reason="missing_target",
             error="Specify --pr, --worktree, or --new-worktree",
+        )
+
+    grant_overrides: dict[str, Any] = {}
+    if grants is not None:
+        if not isinstance(grants, Mapping):
+            return _error_result(
+                status="error",
+                exit_code=EXIT_USAGE,
+                reason="invalid_grants",
+                error="grants must be a mapping",
+            )
+        grant_overrides.update(dict(grants))
+    if edit is not None:
+        grant_overrides["edit"] = edit
+    if commit is not None:
+        grant_overrides["commit"] = commit
+    if push is not None:
+        grant_overrides["push"] = push
+    if github_write is not None:
+        grant_overrides["githubWrite"] = github_write
+    if read_only:
+        grant_overrides["read_only"] = True
+
+    try:
+        effective_grants = default_grants_for_task(
+            task,
+            grant_overrides if grant_overrides else None,
+        )
+    except (ValueError, mailbox.MailboxError) as exc:
+        return _error_result(
+            status="error",
+            exit_code=EXIT_USAGE,
+            reason="invalid_grants",
+            error=str(exc),
         )
 
     resolved_instruction = instruction
@@ -748,7 +917,7 @@ def dispatch_employee(
         except OSError as exc:
             return _error_result(
                 status="error",
-                exit_code=EXIT_BAD_ARGS,
+                exit_code=EXIT_USAGE,
                 reason="invalid_instruction_file",
                 error=f"Unable to read instruction file {instruction_file!r}: {exc}",
             )
@@ -756,23 +925,33 @@ def dispatch_employee(
     if task == "custom" and not (resolved_instruction or "").strip():
         return _error_result(
             status="error",
-            exit_code=EXIT_BAD_ARGS,
+            exit_code=EXIT_USAGE,
             reason="missing_instruction",
             error="custom task requires non-empty instruction or instruction_file",
         )
 
-    runner_fn = runner or default_runner
+    resolved_plugin_root = (
+        os.path.abspath(plugin_root.strip())
+        if plugin_root and plugin_root.strip()
+        else _PLUGIN_ROOT
+    )
+    effective_gh_collector = github_collector or gh_collector
+
     matched_pr: dict[str, Any] | None = None
     wt: dict[str, Any] | None = None
+    rex_state: dict[str, Any] = {}
+    agy_state: dict[str, Any] = {}
+    resolved_state: dict[str, Any] = {}
     viewer_login: str | None = None
     comments: list[dict[str, Any]] | None = None
-    create_cmd: list[str] | None = None
+    matched_endpoint: dict[str, Any] | None = None
+    planned_worktree_path: str | None = None
 
     if new_worktree:
         if not repo or not branch:
             return _error_result(
                 status="error",
-                exit_code=EXIT_BAD_ARGS,
+                exit_code=EXIT_USAGE,
                 reason="missing_repo_or_branch",
                 error="--new-worktree requires both --repo and --branch",
             )
@@ -783,91 +962,117 @@ def dispatch_employee(
                 reason="main_branch_not_allowed",
                 error=f"create-pr cannot target main branch {branch!r}",
             )
-        wt_preview = {"id": None, "path": f"<new:{repo}:{branch}>", "branchShort": branch}
-        resolved_title, preview_brief = build_task_brief(
-            task=task,
-            title=title,
-            pr=None,
-            worktree=wt_preview,
-            instruction=resolved_instruction,
-            base_branch=base_branch,
-            plugin_root=plugin_root,
-            workbench_root=resolved_ctx.root if resolved_ctx.has_workbench else None,
-            employee_id="<planned>" if resolved_ctx.has_workbench else None,
-            state_dir=resolved_ctx.state_dir,
-        )
-        wt_name = _resolve_worktree_name(worktree_name, branch, resolved_title)
-        create_cmd = [
-            "orca", "worktree", "create",
-            "--name", wt_name,
-            *_build_repo_create_args(repo),
-            "--branch", branch,
-            "--json",
-        ]
-        if dry_run:
-            prompt = format_employee_prompt(
-                preview_brief,
-                agent=agent,
-                route_mode="agent_launch",
-                plugin_root=plugin_root,
-            )
-            launch_cmd = [
-                "orca", "agent", "launch", "--agent", agent,
-                "--surface", "terminal", "--worktree", "<new_worktree>",
-                "--prompt", prompt, "--json",
-            ]
-            return {
-                "ok": True,
-                "status": "dry_run",
-                "dryRun": True,
-                "exitCode": EXIT_OK,
-                "task": task,
-                "title": resolved_title,
-                "route": {"mode": "agent_launch", "target": f"new:{repo}:{branch}"},
-                "cmd": launch_cmd,
-                "createCmd": create_cmd,
-                "prompt": prompt,
-                "brief": preview_brief,
-                "warnings": warnings,
-            }
 
-        rc, out, err = _call_runner(runner_fn, create_cmd, input_text=None, timeout=30)
-        if rc != 0:
-            msg = (err or out or f"exit {rc}").strip()[:300]
-            return _error_result(
+        repo_obj, repo_err = _resolve_repo_for_new_worktree(
+            repo,
+            ctx=resolved_ctx,
+            cfg=cfg,
+            git_collector=git_collector,
+            warnings=warnings,
+        )
+        if repo_err is not None or repo_obj is None:
+            return repo_err or _error_result(
                 status="needs_human",
                 exit_code=EXIT_NEEDS_HUMAN,
-                reason="worktree_create_failed",
-                error=msg,
-                cmd=create_cmd,
+                reason="repo_not_found",
+                error=f"Unable to resolve repository {repo!r}",
                 warnings=warnings,
             )
-        payload = _parse_json_output(out) or {}
-        wt = (payload.get("result") or {}).get("worktree") if isinstance(payload, dict) else None
-        if not isinstance(wt, dict):
-            wt = payload.get("worktree") if isinstance(payload, dict) else None
-        if not isinstance(wt, dict):
-            wt = wt_preview
-        route_mode = "agent_launch"
-        route_target = f"id:{wt['id']}" if wt.get("id") else f"path:{wt.get('path')}"
+
+        repo_path = str(repo_obj["path"])
+        try:
+            dest_path = git_worktrees.resolve_new_worktree_path(
+                repo_path=repo_path,
+                branch=branch,
+                name=worktree_name,
+                workbench_root=resolved_ctx.root if resolved_ctx.has_workbench else None,
+                worktree_base_dir=(cfg.get("git") or {}).get("worktreeBaseDir"),
+            )
+        except ValueError as exc:
+            return _error_result(
+                status="error",
+                exit_code=EXIT_USAGE,
+                reason="invalid_worktree_path",
+                error=str(exc),
+                warnings=warnings,
+            )
+
+        planned_worktree_path = str(dest_path)
+        if dry_run:
+            wt = {
+                "id": None,
+                "repoId": repo_obj.get("id"),
+                "name": dest_path.name,
+                "path": planned_worktree_path,
+                "branchShort": branch,
+                "githubRepo": repo_obj.get("githubRepo"),
+                "remotes": list(repo_obj.get("remotes") or []),
+                "isMainWorktree": False,
+                "isArchived": False,
+            }
+            route_mode = "rex_launch"
+            route_target = f"path:{planned_worktree_path}"
+        else:
+            creator = worktree_creator or git_worktrees.create_git_worktree
+            create_res = _call_injectable(
+                creator,
+                repo_path=repo_path,
+                branch=branch,
+                dest_dir=dest_path,
+                base_branch=base_branch,
+            )
+            if not isinstance(create_res, dict) or not create_res.get("ok"):
+                err_msg = (
+                    (create_res or {}).get("error")
+                    if isinstance(create_res, dict)
+                    else "git worktree creation failed"
+                )
+                return _error_result(
+                    status="needs_human",
+                    exit_code=EXIT_NEEDS_HUMAN,
+                    reason="worktree_create_failed",
+                    error=str(err_msg),
+                    plannedWorktreePath=planned_worktree_path,
+                    warnings=warnings,
+                )
+            wt_real = os.path.realpath(str(create_res["worktreePath"]))
+            wt = {
+                "id": f"wt_{hashlib.sha256(wt_real.encode('utf-8')).hexdigest()[:12]}",
+                "repoId": repo_obj.get("id"),
+                "name": os.path.basename(wt_real),
+                "path": wt_real,
+                "branchShort": create_res.get("branch") or branch,
+                "githubRepo": repo_obj.get("githubRepo"),
+                "remotes": list(repo_obj.get("remotes") or []),
+                "isMainWorktree": False,
+                "isArchived": False,
+                "directoryIdentity": create_res.get("directoryIdentity") or _directory_identity_safe(wt_real),
+            }
+            route_mode = "rex_launch"
+            route_target = f"id:{wt['id']}"
     else:
-        matched_pr, wt, orca_repos, agy_state, viewer_login, err_res = _resolve_target_from_pr_and_worktree(
-            task=task,
-            pr_spec=pr_spec,
-            worktree=worktree,
-            repo=repo,
-            scope=scope,
-            runner=runner,
-            orca_collector=orca_collector,
-            agy_collector=agy_collector,
-            gh_collector=gh_collector,
-            warnings=warnings,
+        matched_pr, wt, git_repos, rex_state, agy_state, viewer_login, err_res = (
+            _resolve_target_from_pr_and_worktree(
+                ctx=resolved_ctx,
+                cfg=cfg,
+                task=task,
+                pr_spec=pr_spec,
+                worktree=worktree,
+                repo=repo,
+                scope=scope,
+                runner=runner,
+                rex_collector=rex_collector,
+                git_collector=git_collector,
+                agy_collector=agy_collector,
+                github_collector=effective_gh_collector,
+                warnings=warnings,
+            )
         )
         if err_res is not None:
             return err_res
 
         if task == "create-pr" and wt is not None:
-            if _is_main_branch_worktree(wt, orca_repos):
+            if _is_main_branch_worktree(wt, git_repos):
                 return _error_result(
                     status="needs_human",
                     exit_code=EXIT_NEEDS_HUMAN,
@@ -886,10 +1091,28 @@ def dispatch_employee(
                     warnings=warnings,
                 )
 
-        resolved_state = resolve_worktree_agent_state(wt, agy_state) if wt else {}
-        route_mode, route_target = select_worktree_dispatch_target(wt, resolved_state, agent=agent)
+        endpoints = _load_registered_endpoints(resolved_ctx.state_dir, dry_run=dry_run)
+        matched_endpoint = _find_worktree_mailbox_endpoint(wt, endpoints)
+
+        resolved_state = (
+            rex_runtime.resolve_worktree_agent_state(
+                wt,
+                agy_state,
+                rex_state,
+                mailbox_endpoints=endpoints,
+            )
+            if wt
+            else {}
+        )
+        route_mode, route_target = select_worktree_dispatch_target(
+            wt,
+            resolved_state,
+            agent=norm_agent,
+            mailbox_endpoint=matched_endpoint,
+            queue_if_busy=queue_if_busy,
+        )
         if route_mode == "needs_human":
-            return {
+            needs_res: dict[str, Any] = {
                 "ok": False,
                 "status": "needs_human",
                 "exitCode": EXIT_NEEDS_HUMAN,
@@ -899,6 +1122,11 @@ def dispatch_employee(
                 "worktree": wt,
                 "warnings": warnings,
             }
+            if route_target == "agent_blocked":
+                needs_res["agentStatus"] = resolved_state.get("agentStatus")
+                needs_res["blockedKind"] = resolved_state.get("blockedKind")
+                needs_res["blockedMsg"] = resolved_state.get("blockedMsg")
+            return needs_res
         if route_mode == "skip_busy":
             return {
                 "ok": False,
@@ -922,7 +1150,7 @@ def dispatch_employee(
             except ValueError as exc:
                 return _error_result(
                     status="error",
-                    exit_code=EXIT_BAD_ARGS,
+                    exit_code=EXIT_USAGE,
                     reason="comment_not_found",
                     error=str(exc),
                     pr=matched_pr,
@@ -946,15 +1174,83 @@ def dispatch_employee(
         instruction=resolved_instruction,
         comments=comments,
         base_branch=base_branch,
-        plugin_root=plugin_root,
+        plugin_root=resolved_plugin_root,
         workbench_root=resolved_ctx.root if resolved_ctx.has_workbench else None,
         employee_id="<planned>" if resolved_ctx.has_workbench else None,
         state_dir=resolved_ctx.state_dir,
+        grants=effective_grants,
+        agent=norm_agent,
     )
+
+    secretaryctl_path = os.path.join(resolved_plugin_root, "scripts", "secretaryctl.py")
+    employee_skill_path = os.path.join(resolved_plugin_root, EMPLOYEE_PROTOCOL_RELPATH)
+    bootstrap_prompt = (
+        format_agy_bootstrap_prompt(
+            secretaryctl_path,
+            state_dir=resolved_ctx.state_dir,
+            skill_path=employee_skill_path,
+            use_swarm=use_swarm,
+        )
+        if norm_agent == "antigravity"
+        else None
+    )
+
+    extra: dict[str, Any] = {
+        "task": task,
+        "title": resolved_title,
+        "pr": matched_pr,
+        "worktree": wt,
+    }
+    if comments is not None:
+        extra["commentCount"] = len(comments)
+    if pr_comments_sync is not None:
+        extra["prCommentsSync"] = pr_comments_sync
+    if planned_worktree_path is not None:
+        extra["plannedWorktreePath"] = planned_worktree_path
+
+    if dry_run:
+        if norm_agent == "antigravity":
+            if route_mode == "rex_launch":
+                planned_delivery = "rex_launch_mailbox"
+            else:
+                planned_delivery = "mailbox_watcher_or_queued"
+        else:
+            planned_delivery = "rex_launch_pull"
+
+        return {
+            "ok": True,
+            "status": "dry_run",
+            "dryRun": True,
+            "exitCode": EXIT_OK,
+            "deliveryMode": planned_delivery,
+            "route": {"mode": route_mode, "target": route_target},
+            "grants": effective_grants,
+            "target": {
+                "agent": norm_agent,
+                "worktreeId": (wt or {}).get("id"),
+                "worktreePath": (wt or {}).get("path"),
+                "branch": branch
+                or (matched_pr or {}).get("headRefName")
+                or (wt or {}).get("branchShort")
+                or (wt or {}).get("branch"),
+                "prUrl": (matched_pr or {}).get("url") if matched_pr else None,
+            },
+            "preview": {
+                "title": resolved_title,
+                "briefExcerpt": preview_brief[:400],
+                "bootstrapPrompt": bootstrap_prompt,
+            },
+            "brief": preview_brief,
+            "warnings": warnings,
+            **extra,
+        }
+
+    assert wt is not None and wt.get("path")
+    wt_path = str(wt["path"])
 
     emp_id: str | None = None
     full_brief = preview_brief
-    if resolved_ctx.has_workbench and resolved_ctx.root and not dry_run:
+    if resolved_ctx.has_workbench and resolved_ctx.root:
         combined_links = list(links or [])
         pr_url = (matched_pr or {}).get("url")
         if pr_url and pr_url not in combined_links:
@@ -962,17 +1258,19 @@ def dispatch_employee(
         emp = upsert_employee(
             resolved_ctx.root,
             title=resolved_title,
-            agent=agent,
+            agent=norm_agent,
             repo=repo
             or str((matched_pr or {}).get("repository") or (matched_pr or {}).get("repo") or "")
-            or str((wt or {}).get("repoId") or ""),
-            worktree_id=str(wt["id"]) if wt and wt.get("id") else None,
-            worktree_path=str(wt.get("path") or "") or None if wt else None,
+            or str((wt or {}).get("githubRepo") or (wt or {}).get("repoId") or ""),
+            worktree_id=str(wt["id"]) if wt.get("id") else None,
+            worktree_path=wt_path,
             branch=branch
             or (matched_pr or {}).get("headRefName")
-            or (wt or {}).get("branchShort")
-            or (wt or {}).get("branch"),
-            orca_address=route_target if route_mode == "orchestration_send" else None,
+            or wt.get("branchShort")
+            or wt.get("branch"),
+            mail_address=str(matched_endpoint["address"]) if matched_endpoint else None,
+            rex_block_id=(matched_endpoint or {}).get("rexBlockId"),
+            rex_session=(matched_endpoint or {}).get("rexSession"),
             status="planned",
             brief_summary=preview_brief.strip()[:200],
             links=combined_links,
@@ -987,74 +1285,475 @@ def dispatch_employee(
             instruction=resolved_instruction,
             comments=comments,
             base_branch=base_branch,
-            plugin_root=plugin_root,
+            plugin_root=resolved_plugin_root,
             workbench_root=resolved_ctx.root,
             employee_id=emp_id,
             state_dir=resolved_ctx.state_dir,
+            grants=effective_grants,
+            agent=norm_agent,
         )
+        extra["title"] = resolved_title
 
-    prompt = format_employee_prompt(
-        full_brief,
-        agent=agent,
-        route_mode=route_mode,
-        plugin_root=plugin_root,
-    )
-    subject = f"Employee Dispatch: {resolved_title}"
+    effective_session = rex_session or (cfg.get("rex") or {}).get("defaultSession")
+    agy_args = list((cfg.get("rex") or {}).get("agyArgs") or [])
+    launcher = rex_launcher or rex_runtime.launch_rex_process
+    waker = rex_waker or rex_runtime.wake_idle_rex_block
+    collector_runner = _compat_collector_runner(runner) if runner is not None else None
 
-    if route_mode == "orchestration_send":
-        cmd = [
-            "orca", "orchestration", "send", "--to", route_target,
-            "--type", "handoff", "--subject", subject,
-            "--body-file", "-", "--delivery", "immediate", "--json",
-        ]
-        stdin_text: str | None = prompt
-    else:
-        cmd = [
-            "orca", "agent", "launch", "--agent", agent,
-            "--surface", "terminal", "--worktree", route_target,
-            "--prompt", prompt, "--json",
-        ]
-        stdin_text = None
-
-    extra: dict[str, Any] = {
-        "task": task,
+    mail_meta: dict[str, Any] = {
         "title": resolved_title,
-        "pr": matched_pr,
-        "worktree": wt,
+        "worktreePath": wt_path,
     }
-    if comments is not None:
-        extra["commentCount"] = len(comments)
-    if pr_comments_sync is not None:
-        extra["prCommentsSync"] = pr_comments_sync
-    if create_cmd is not None:
-        extra["createCmd"] = create_cmd
+    if emp_id:
+        mail_meta["employeeId"] = emp_id
+    if matched_pr and matched_pr.get("url"):
+        mail_meta["prUrl"] = str(matched_pr["url"])
 
-    if dry_run:
+    # Branch 1: Antigravity reuse via bidirectional mailbox (mailbox_send / mailbox_queue)
+    if norm_agent == "antigravity" and route_mode in ("mailbox_send", "mailbox_queue"):
+        address = route_target
+        try:
+            send_res = mailbox.send_message(
+                resolved_ctx.state_dir,
+                to=address,
+                text=full_brief,
+                task=task,
+                grants=effective_grants,
+                meta=mail_meta,
+            )
+        except mailbox.MailboxError as exc:
+            canceled = (
+                upsert_employee(
+                    resolved_ctx.root,
+                    emp_id=emp_id,
+                    status="canceled",
+                    last_progress=f"mailbox send failed: {exc}",
+                    last_checked_at=utc_now_iso(),
+                )
+                if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+                else None
+            )
+            return _error_result(
+                status="error",
+                exit_code=EXIT_ERROR,
+                reason="mailbox_send_failed",
+                error=str(exc),
+                employee=_sanitize_employee_for_output(canceled),
+                route={"mode": route_mode, "target": address},
+                grants=effective_grants,
+                warnings=warnings,
+                **extra,
+            )
+
+        watcher_info = mailbox.is_watcher_active(resolved_ctx.state_dir, address)
+        watcher_active = bool(watcher_info.get("active"))
+
+        raw_ep_block = (matched_endpoint or {}).get("rexBlockId")
+        rex_block_id = (
+            raw_ep_block.strip()
+            if isinstance(raw_ep_block, str) and raw_ep_block.strip()
+            else None
+        )
+        raw_ep_session = (matched_endpoint or {}).get("rexSession")
+        ep_rex_session = (
+            raw_ep_session.strip()
+            if isinstance(raw_ep_session, str) and raw_ep_session.strip()
+            else None
+        )
+        resolved_rex_session = ep_rex_session or effective_session
+
+        if route_mode == "mailbox_send" and (
+            emp_id is not None or rex_block_id is not None or resolved_rex_session is not None
+        ):
+            mailbox.update_endpoint_runtime(
+                resolved_ctx.state_dir,
+                address,
+                employee_id=emp_id,
+                rex_block_id=rex_block_id,
+                rex_session=resolved_rex_session,
+            )
+
+        wake_result: dict[str, Any] | None = None
+        if watcher_active:
+            delivery_mode = "mailbox_watcher"
+        else:
+            fallback_wake = bool(wake_rex or (cfg.get("rex") or {}).get("fallbackWakeOnIdle", False))
+            if fallback_wake and rex_block_id:
+                wake_kwargs: dict[str, Any] = {
+                    "expected_worktree_path": wt_path,
+                    "agy_state": agy_state,
+                }
+                if resolved_rex_session is not None:
+                    wake_kwargs["session"] = resolved_rex_session
+                if collector_runner is not None:
+                    wake_kwargs["runner"] = collector_runner
+                wake_result = _call_injectable(
+                    waker,
+                    rex_block_id,
+                    FIXED_REX_WAKE_MESSAGE,
+                    **wake_kwargs,
+                )
+                if isinstance(wake_result, dict) and wake_result.get("ok"):
+                    delivery_mode = "mailbox_rex_wake"
+                else:
+                    delivery_mode = "mailbox_queued"
+                    warnings.append("no_active_mail_watcher")
+                    gate = (wake_result or {}).get("gate") or (wake_result or {}).get("status") or "rejected"
+                    reason = (wake_result or {}).get("reason") or "wake rejected"
+                    warnings.append(f"rex_wake_rejected:{gate}:{reason}")
+            else:
+                delivery_mode = "mailbox_queued"
+                warnings.append("no_active_mail_watcher")
+
+        updated = (
+            upsert_employee(
+                resolved_ctx.root,
+                emp_id=emp_id,
+                rex_block_id=rex_block_id,
+                rex_session=resolved_rex_session,
+                mail_address=address,
+                status="dispatched",
+                last_progress=f"dispatched via {delivery_mode} ({address[:12]})",
+                last_checked_at=utc_now_iso(),
+            )
+            if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+            else None
+        )
+        res_out: dict[str, Any] = {
+            "ok": True,
+            "status": "dispatched",
+            "dryRun": False,
+            "exitCode": EXIT_OK,
+            "deliveryMode": delivery_mode,
+            "employee": _sanitize_employee_for_output(updated),
+            "route": {"mode": route_mode, "target": address},
+            "grants": effective_grants,
+            "mailbox": {
+                "address": address,
+                "messageId": send_res["message"]["id"],
+                "seq": send_res["message"]["seq"],
+                "deduplicated": bool(send_res.get("deduplicated")),
+                "watcherActive": watcher_active,
+            },
+            "warnings": warnings,
+            **extra,
+        }
+        if wake_result is not None:
+            res_out["wakeResult"] = wake_result
+        return res_out
+
+    # Branch 2: Antigravity first launch (register -> send -> rex run)
+    if norm_agent == "antigravity":
+        try:
+            reg = mailbox.register_endpoint(
+                resolved_ctx.state_dir,
+                worktree_path=wt_path,
+                agent="antigravity",
+                employee_id=emp_id,
+                rex_session=effective_session,
+            )
+        except mailbox.MailboxError as exc:
+            canceled = (
+                upsert_employee(
+                    resolved_ctx.root,
+                    emp_id=emp_id,
+                    status="canceled",
+                    last_progress=f"mailbox register failed: {exc}",
+                    last_checked_at=utc_now_iso(),
+                )
+                if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+                else None
+            )
+            return _error_result(
+                status="error",
+                exit_code=EXIT_ERROR,
+                reason="mailbox_register_failed",
+                error=str(exc),
+                employee=_sanitize_employee_for_output(canceled),
+                route={"mode": route_mode, "target": route_target},
+                grants=effective_grants,
+                warnings=warnings,
+                **extra,
+            )
+
+        endpoint = reg["endpoint"]
+        address = str(endpoint["address"])
+        generation = str(endpoint["generation"])
+        env_overrides = dict(reg["env"])
+
+        try:
+            send_res = mailbox.send_message(
+                resolved_ctx.state_dir,
+                to=address,
+                text=full_brief,
+                task=task,
+                grants=effective_grants,
+                meta=mail_meta,
+            )
+        except mailbox.MailboxError as exc:
+            mailbox.retire_endpoint(resolved_ctx.state_dir, address, reason="initial_send_failed")
+            canceled = (
+                upsert_employee(
+                    resolved_ctx.root,
+                    emp_id=emp_id,
+                    status="canceled",
+                    last_progress=f"initial mailbox send failed: {exc}",
+                    last_checked_at=utc_now_iso(),
+                )
+                if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+                else None
+            )
+            return _error_result(
+                status="error",
+                exit_code=EXIT_ERROR,
+                reason="mailbox_send_failed",
+                error=str(exc),
+                employee=_sanitize_employee_for_output(canceled),
+                route={"mode": route_mode, "target": route_target},
+                grants=effective_grants,
+                warnings=warnings,
+                **extra,
+            )
+
+        assert bootstrap_prompt is not None
+        try:
+            argv = rex_runtime.build_agent_launch_argv(
+                "antigravity",
+                bootstrap_prompt,
+                env_overrides=env_overrides,
+                agy_args=agy_args,
+                binary_resolver=binary_resolver,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            retire_res = mailbox.retire_endpoint(
+                resolved_ctx.state_dir,
+                address,
+                reason="rex_launch_failed",
+            )
+            canceled = (
+                upsert_employee(
+                    resolved_ctx.root,
+                    emp_id=emp_id,
+                    status="canceled",
+                    last_progress=f"rex launch failed: {exc}",
+                    last_checked_at=utc_now_iso(),
+                )
+                if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+                else None
+            )
+            return _error_result(
+                status="error",
+                exit_code=EXIT_ERROR,
+                reason="rex_launch_failed",
+                error=str(exc),
+                employee=_sanitize_employee_for_output(canceled),
+                returnedMessageCount=len(retire_res.get("returnedMessages") or []),
+                route={"mode": route_mode, "target": route_target},
+                grants=effective_grants,
+                warnings=warnings,
+                **extra,
+            )
+
+        launch_kwargs: dict[str, Any] = {
+            "session": effective_session,
+            "label": f"agy:{wt.get('name') or os.path.basename(wt_path)}",
+        }
+        if collector_runner is not None:
+            launch_kwargs["runner"] = collector_runner
+        launch_res = _call_injectable(launcher, wt_path, argv, **launch_kwargs)
+
+        if not isinstance(launch_res, dict) or not launch_res.get("ok"):
+            err_msg = str(
+                (launch_res or {}).get("error")
+                if isinstance(launch_res, dict)
+                else "rex launch failed"
+            )[:300]
+            retire_res = mailbox.retire_endpoint(
+                resolved_ctx.state_dir,
+                address,
+                reason="rex_launch_failed",
+            )
+            canceled = (
+                upsert_employee(
+                    resolved_ctx.root,
+                    emp_id=emp_id,
+                    status="canceled",
+                    last_progress=f"rex launch failed: {err_msg}",
+                    last_checked_at=utc_now_iso(),
+                )
+                if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+                else None
+            )
+            return _error_result(
+                status="error",
+                exit_code=EXIT_ERROR,
+                reason="rex_launch_failed",
+                error=err_msg,
+                employee=_sanitize_employee_for_output(canceled),
+                returnedMessageCount=len(retire_res.get("returnedMessages") or []),
+                route={"mode": route_mode, "target": route_target},
+                grants=effective_grants,
+                warnings=warnings,
+                **extra,
+            )
+
+        block_id = launch_res.get("blockId")
+        window_id = launch_res.get("windowId")
+        mailbox.update_endpoint_runtime(
+            resolved_ctx.state_dir,
+            address,
+            rex_block_id=block_id,
+            rex_session=effective_session,
+            employee_id=emp_id,
+        )
+        updated = (
+            upsert_employee(
+                resolved_ctx.root,
+                emp_id=emp_id,
+                rex_block_id=block_id,
+                rex_session=effective_session,
+                rex_window_id=window_id,
+                mail_address=address,
+                mail_generation=generation,
+                status="dispatched",
+                last_progress=f"dispatched via rex_launch_mailbox ({block_id})",
+                last_checked_at=utc_now_iso(),
+            )
+            if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+            else None
+        )
         return {
             "ok": True,
-            "status": "dry_run",
-            "dryRun": True,
+            "status": "dispatched",
+            "dryRun": False,
             "exitCode": EXIT_OK,
-            "route": {"mode": route_mode, "target": route_target},
-            "cmd": cmd,
-            "prompt": prompt,
-            "brief": full_brief,
+            "deliveryMode": "rex_launch_mailbox",
+            "employee": _sanitize_employee_for_output(updated),
+            "route": {"mode": route_mode, "target": block_id or route_target},
+            "grants": effective_grants,
+            "mailbox": {
+                "address": address,
+                "messageId": send_res["message"]["id"],
+                "seq": send_res["message"]["seq"],
+            },
+            "rex": {
+                "blockId": block_id,
+                "session": effective_session,
+                "windowId": window_id,
+                "commandRedacted": launch_res.get("commandRedacted"),
+            },
             "warnings": warnings,
             **extra,
         }
 
-    return _execute_dispatch_command(
-        resolved_ctx,
-        runner_fn=runner_fn,
-        cmd=cmd,
-        stdin_text=stdin_text,
-        prompt=prompt,
+    # Branch 3: Non-antigravity employee (codex / claude) -> rex_launch_pull
+    prompt = format_employee_prompt(
+        full_brief,
+        agent=norm_agent,
         route_mode=route_mode,
-        route_target=route_target,
-        emp_id=emp_id,
-        extra=extra,
-        warnings=warnings,
+        plugin_root=resolved_plugin_root,
     )
+    try:
+        argv = rex_runtime.build_agent_launch_argv(
+            norm_agent,
+            prompt,
+            binary_resolver=binary_resolver,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        canceled = (
+            upsert_employee(
+                resolved_ctx.root,
+                emp_id=emp_id,
+                status="canceled",
+                last_progress=f"rex launch failed: {exc}",
+                last_checked_at=utc_now_iso(),
+            )
+            if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+            else None
+        )
+        return _error_result(
+            status="error",
+            exit_code=EXIT_ERROR,
+            reason="rex_launch_failed",
+            error=str(exc),
+            employee=_sanitize_employee_for_output(canceled),
+            route={"mode": route_mode, "target": route_target},
+            grants=effective_grants,
+            warnings=warnings,
+            **extra,
+        )
+
+    launch_kwargs = {
+        "session": effective_session,
+        "label": f"{norm_agent}:{wt.get('name') or os.path.basename(wt_path)}",
+    }
+    if collector_runner is not None:
+        launch_kwargs["runner"] = collector_runner
+    launch_res = _call_injectable(launcher, wt_path, argv, **launch_kwargs)
+
+    if not isinstance(launch_res, dict) or not launch_res.get("ok"):
+        err_msg = str(
+            (launch_res or {}).get("error")
+            if isinstance(launch_res, dict)
+            else "rex launch failed"
+        )[:300]
+        canceled = (
+            upsert_employee(
+                resolved_ctx.root,
+                emp_id=emp_id,
+                status="canceled",
+                last_progress=f"rex launch failed: {err_msg}",
+                last_checked_at=utc_now_iso(),
+            )
+            if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+            else None
+        )
+        return _error_result(
+            status="error",
+            exit_code=EXIT_ERROR,
+            reason="rex_launch_failed",
+            error=err_msg,
+            employee=_sanitize_employee_for_output(canceled),
+            route={"mode": route_mode, "target": route_target},
+            grants=effective_grants,
+            warnings=warnings,
+            **extra,
+        )
+
+    block_id = launch_res.get("blockId")
+    window_id = launch_res.get("windowId")
+    updated = (
+        upsert_employee(
+            resolved_ctx.root,
+            emp_id=emp_id,
+            rex_block_id=block_id,
+            rex_session=effective_session,
+            rex_window_id=window_id,
+            status="dispatched",
+            last_progress=f"dispatched via rex_launch_pull ({block_id})",
+            last_checked_at=utc_now_iso(),
+        )
+        if resolved_ctx.has_workbench and resolved_ctx.root and emp_id
+        else None
+    )
+    return {
+        "ok": True,
+        "status": "dispatched",
+        "dryRun": False,
+        "exitCode": EXIT_OK,
+        "deliveryMode": "rex_launch_pull",
+        "employee": _sanitize_employee_for_output(updated),
+        "route": {"mode": route_mode, "target": block_id or route_target},
+        "grants": effective_grants,
+        "rex": {
+            "blockId": block_id,
+            "session": effective_session,
+            "windowId": window_id,
+            "commandRedacted": launch_res.get("commandRedacted"),
+        },
+        "warnings": warnings,
+        **extra,
+    }
 
 
 def format_dispatch_markdown(result: dict[str, Any]) -> str:
@@ -1065,14 +1764,19 @@ def format_dispatch_markdown(result: dict[str, Any]) -> str:
     lines = [
         f"## Dispatch: {title}",
         f"- Status: `{status}` | Exit: `{exit_code}`"
-        + (f" | Task: `{result['task']}`" if result.get("task") else ""),
+        + (f" | Task: `{result['task']}`" if result.get("task") else "")
+        + (f" | Delivery: `{result['deliveryMode']}`" if result.get("deliveryMode") else ""),
     ]
 
     route = result.get("route")
     if isinstance(route, dict) and route:
         target = route.get("target") or route.get("reason") or "-"
-        fb = f" (fallback from `{route['fallbackFrom']}`)" if route.get("fallbackFrom") else ""
-        lines.append(f"- Route: `{route.get('mode') or '-'}` -> `{target}`{fb}")
+        lines.append(f"- Route: `{route.get('mode') or '-'}` -> `{target}`")
+
+    grants = result.get("grants")
+    if isinstance(grants, dict):
+        grants_str = ", ".join(f"{k}={'true' if v else 'false'}" for k, v in grants.items())
+        lines.append(f"- Grants: `{grants_str}`")
 
     emp = result.get("employee")
     if isinstance(emp, dict) and emp.get("id"):
@@ -1107,6 +1811,9 @@ def report_employee_status(
     assignment_id: str,
     status: str,
     summary: str = "",
+    *,
+    rex_block_id: str | None = None,
+    mail_address: str | None = None,
 ) -> dict[str, Any]:
     """Atomically record an employee callback status without rendering views."""
     valid_reported = EMPLOYEE_ACTIVE_STATUSES | EMPLOYEE_TERMINAL_STATUSES | {"blocked"}
@@ -1128,6 +1835,8 @@ def report_employee_status(
     return upsert_employee(
         abs_root,
         emp_id=assignment_id,
+        rex_block_id=rex_block_id,
+        mail_address=mail_address,
         status=mapped_status,
         last_progress=progress if summary or status == "blocked" else None,
         last_checked_at=utc_now_iso(),

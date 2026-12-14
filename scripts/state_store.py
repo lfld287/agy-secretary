@@ -4,6 +4,8 @@ import errno
 import fcntl
 import json
 import os
+import secrets
+import stat
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -182,3 +184,118 @@ def update_state_locked(
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+def fsync_dir(path: str | os.PathLike[str]) -> None:
+    """Fsync a directory descriptor to make renames/creations durable."""
+    dir_path = os.fspath(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    fd = os.open(dir_path, flags)
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EROFS, errno.EBADF):
+                raise
+    finally:
+        os.close(fd)
+
+
+def ensure_private_dir(path: str | os.PathLike[str], mode: int = 0o700) -> str:
+    """Create or validate a private directory, rejecting symlinks and foreign owners."""
+    abs_path = os.path.abspath(os.fspath(path))
+    if os.path.lexists(abs_path):
+        info = os.lstat(abs_path)
+        if stat.S_ISLNK(info.st_mode):
+            raise OSError(errno.ELOOP, f"Refusing symlink directory: {abs_path}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.ENOTDIR, f"Not a directory: {abs_path}")
+        if info.st_uid != os.geteuid():
+            raise PermissionError(f"Directory not owned by current user: {abs_path}")
+    else:
+        parent = os.path.dirname(abs_path)
+        if parent and not os.path.exists(parent):
+            os.makedirs(parent, exist_ok=True)
+        try:
+            os.mkdir(abs_path, mode)
+        except FileExistsError:
+            pass
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    fd = os.open(abs_path, flags)
+    try:
+        finfo = os.fstat(fd)
+        if not stat.S_ISDIR(finfo.st_mode):
+            raise OSError(errno.ENOTDIR, f"Not a directory: {abs_path}")
+        if finfo.st_uid != os.geteuid():
+            raise PermissionError(f"Directory not owned by current user: {abs_path}")
+        if stat.S_IMODE(finfo.st_mode) != mode:
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    return abs_path
+
+
+def read_json_strict(path: str | os.PathLike[str]) -> Any:
+    """Strictly read a regular, owned, non-symlink, single-link JSON file."""
+    abs_path = os.path.abspath(os.fspath(path))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(abs_path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected regular file: {abs_path}")
+        if info.st_nlink != 1:
+            raise ValueError(f"Refusing hard-linked file (st_nlink={info.st_nlink}): {abs_path}")
+        if info.st_uid != os.geteuid():
+            raise PermissionError(f"File not owned by current user: {abs_path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return json.load(fh)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def atomic_write_json_private(
+    path: str | os.PathLike[str],
+    data: Any,
+    *,
+    mode: int = 0o600,
+) -> None:
+    """Atomically write JSON with strict mode (0o600), O_NOFOLLOW, fsync, and parent dir fsync."""
+    abs_path = os.path.abspath(os.fspath(path))
+    if os.path.lexists(abs_path):
+        info = os.lstat(abs_path)
+        if stat.S_ISLNK(info.st_mode):
+            raise OSError(errno.ELOOP, f"Refusing to overwrite symlink: {abs_path}")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Target is not a regular file: {abs_path}")
+        if info.st_uid != os.geteuid():
+            raise PermissionError(f"Target not owned by current user: {abs_path}")
+    parent = os.path.dirname(abs_path)
+    tmp_path = os.path.join(parent, f".{os.path.basename(abs_path)}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            json.dump(data, fh, indent=2, sort_keys=True, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, abs_path)
+        tmp_path = ""
+        fsync_dir(parent)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_path and os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass

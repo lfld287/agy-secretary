@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts")))
 
+import mailbox
 from pr_comments import (
     comment_fingerprint,
     list_pr_comments,
@@ -139,13 +140,17 @@ class TestPrCommentsAndRadar(unittest.TestCase):
     def test_capabilities_pruning_skips_disabled_modules(self):
         update_workbench_config(
             self.root,
-            {"capabilities": {"orca": False, "github": False, "linear": False, "prComments": False}},
+            {"capabilities": {"rex": False, "github": False, "linear": False, "prComments": False, "mailbox": False}},
         )
-        called = {"orca": 0, "agy": 0, "gh": 0}
+        called = {"rex": 0, "git": 0, "agy": 0, "gh": 0}
 
-        def _orca():
-            called["orca"] += 1
-            return {"ok": True, "worktrees": []}
+        def _rex():
+            called["rex"] += 1
+            return {"ok": True, "sessions": [], "blocks": []}
+
+        def _git():
+            called["git"] += 1
+            return {"ok": True, "repos": [], "worktrees": []}
 
         def _agy():
             called["agy"] += 1
@@ -155,21 +160,55 @@ class TestPrCommentsAndRadar(unittest.TestCase):
             called["gh"] += 1
             return {"ok": True, "prs": []}
 
-        res = refresh_radar(self.ctx, orca_collector=_orca, agy_collector=_agy, gh_collector=_gh)
+        res = refresh_radar(
+            self.ctx,
+            rex_collector=_rex,
+            git_collector=_git,
+            agy_collector=_agy,
+            github_collector=_gh,
+        )
         self.assertTrue(res["ok"])
-        self.assertEqual(called, {"orca": 0, "agy": 0, "gh": 0})
+        self.assertEqual(called, {"rex": 0, "git": 0, "agy": 0, "gh": 0})
+        self.assertEqual(
+            res["capabilities"],
+            {"rex": False, "github": False, "prComments": False, "mailbox": False},
+        )
 
         lin = ingest_linear_items(self.ctx, [{"identifier": "ENG-1", "title": "Skip me"}])
         self.assertTrue(lin["skipped"])
+
+    def test_capabilities_v1_orca_false_skips_rex_agy_git(self):
+        cfg_path = os.path.join(self.state_dir, "workbench.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "schemaVersion": 1,
+                    "capabilities": {"orca": False, "github": False, "linear": True, "prComments": False},
+                },
+                fh,
+            )
+        called = {"rex": 0, "git": 0, "agy": 0, "gh": 0}
+
+        res = refresh_radar(
+            self.ctx,
+            rex_collector=lambda: (called.__setitem__("rex", called["rex"] + 1) or {"ok": True, "sessions": [], "blocks": []}),
+            git_collector=lambda: (called.__setitem__("git", called["git"] + 1) or {"ok": True, "repos": [], "worktrees": []}),
+            agy_collector=lambda: (called.__setitem__("agy", called["agy"] + 1) or {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}}),
+            github_collector=lambda: (called.__setitem__("gh", called["gh"] + 1) or {"ok": True, "prs": []}),
+        )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["capabilities"]["rex"])
+        self.assertEqual(called, {"rex": 0, "git": 0, "agy": 0, "gh": 0})
 
     def test_patrol_singleton_lock_prevents_reentry(self):
         lock_path = os.path.join(self.state_dir, ".radar.lock")
         with PatrolSingletonLock(lock_path):
             res = refresh_radar(
                 self.ctx,
-                orca_collector=lambda: {"ok": True, "worktrees": []},
+                rex_collector=lambda: {"ok": True, "sessions": [], "blocks": []},
+                git_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
                 agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
-                gh_collector=lambda: {"ok": True, "prs": []},
+                github_collector=lambda: {"ok": True, "prs": []},
             )
         self.assertFalse(res["ok"])
         self.assertEqual(res["status"], "busy")
@@ -246,11 +285,13 @@ class TestPrCommentsAndRadar(unittest.TestCase):
 
         ref = refresh_radar(
             self.ctx,
-            orca_collector=lambda: {
+            rex_collector=lambda: {"ok": True, "sessions": [], "blocks": []},
+            git_collector=lambda: {
                 "ok": True,
+                "repos": [],
                 "worktrees": [
-                    {"id": "wt-1", "path": wt_path, "branchShort": "feat/ENG-101-auth", "agents": [], "liveTerminalCount": 0},
-                    {"id": "wt-2", "path": wt_path + "-missing", "branchShort": "feat/ENG-102-done", "agents": [], "liveTerminalCount": 0},
+                    {"id": "wt-1", "path": wt_path, "branchShort": "feat/ENG-101-auth"},
+                    {"id": "wt-2", "path": wt_path + "-missing", "branchShort": "feat/ENG-102-done"},
                 ],
             },
             agy_collector=lambda: {
@@ -258,7 +299,7 @@ class TestPrCommentsAndRadar(unittest.TestCase):
                 "conversations": [],
                 "swarmsByRootId": {},
             },
-            gh_collector=lambda: {"ok": True, "prs": [pr]},
+            github_collector=lambda: {"ok": True, "prs": [pr]},
             now_iso="2026-12-11T01:00:00Z",
         )
         self.assertTrue(ref["ok"])
@@ -374,9 +415,14 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         pr = _make_pr(number=50, title="ENG-50 pr")
         refresh_radar(
             self.ctx,
-            orca_collector=lambda: {"ok": True, "worktrees": [{"id": "wt-50", "path": self.root, "branchShort": "feat/50", "agents": [], "liveTerminalCount": 0}]},
+            rex_collector=lambda: {"ok": True, "sessions": [], "blocks": []},
+            git_collector=lambda: {
+                "ok": True,
+                "repos": [],
+                "worktrees": [{"id": "wt-50", "path": self.root, "branchShort": "feat/50"}],
+            },
             agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
-            gh_collector=lambda: {"ok": True, "prs": [pr]},
+            github_collector=lambda: {"ok": True, "prs": [pr]},
             now_iso="2026-12-11T00:01:00Z",
         )
 
@@ -482,33 +528,52 @@ class TestPrCommentsAndRadar(unittest.TestCase):
                 self.assertEqual([it["identifier"] for it in cache["sources"]["linear"]["items"]], ["ENG-11", "ENG-12"])
                 self.assertEqual([it["identifier"] for it in cache["linearIssues"]], ["ENG-11", "ENG-12"])
 
-    def test_refresh_radar_orca_failure_preserves_cached_worktrees(self):
+    def test_refresh_radar_rex_and_git_failure_preserves_cached_worktrees(self):
         wt_path = os.path.join(self.root, "wt-keep")
         os.makedirs(wt_path, exist_ok=True)
         refresh_radar(
             self.ctx,
-            orca_collector=lambda: {
+            rex_collector=lambda: {"ok": True, "sessions": [{"sessionId": "s1"}], "blocks": []},
+            git_collector=lambda: {
                 "ok": True,
-                "worktrees": [{"id": "wt-keep", "path": wt_path, "branchShort": "feat/keep", "agents": [], "liveTerminalCount": 0}],
+                "repos": [{"id": "r1", "githubRepo": "acme/app"}],
+                "worktrees": [{"id": "wt-keep", "path": wt_path, "branchShort": "feat/keep"}],
             },
             agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
-            gh_collector=lambda: {"ok": True, "prs": []},
+            github_collector=lambda: {"ok": True, "prs": []},
             now_iso="2026-12-11T01:00:00Z",
         )
 
-        # Second refresh fails on orca
-        refresh_radar(
+        # Second refresh fails on rex -> cached worktrees & repos preserved with warning
+        ref_rex_fail = refresh_radar(
             self.ctx,
-            orca_collector=lambda: {"ok": False, "worktrees": [], "warnings": ["orca unreachable"]},
+            rex_collector=lambda: {"ok": False, "sessions": [], "blocks": [], "warnings": ["rex daemon unreachable"]},
+            git_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
             agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
-            gh_collector=lambda: {"ok": True, "prs": []},
+            github_collector=lambda: {"ok": True, "prs": []},
             now_iso="2026-12-11T01:05:00Z",
         )
+        self.assertIn("rex daemon unreachable", ref_rex_fail["warnings"])
+        cache1, _ = load_json_safe(os.path.join(self.state_dir, RADAR_CACHE_FILE), dict)
+        self.assertFalse(cache1["sources"]["rex"]["ok"])
+        self.assertEqual([w["id"] for w in cache1["worktrees"]], ["wt-keep"])
+        self.assertEqual([r["id"] for r in cache1["repos"]], ["r1"])
 
-        cache, _ = load_json_safe(os.path.join(self.state_dir, RADAR_CACHE_FILE), dict)
-        self.assertFalse(cache["sources"]["orca"]["ok"])
-        self.assertEqual([w["id"] for w in cache["worktrees"]], ["wt-keep"])
-        self.assertEqual([w["id"] for w in cache["sources"]["orca"]["worktrees"]], ["wt-keep"])
+        # Third refresh fails on git -> cached worktrees & repos preserved with warning
+        ref_git_fail = refresh_radar(
+            self.ctx,
+            rex_collector=lambda: {"ok": True, "sessions": [{"sessionId": "s1"}], "blocks": []},
+            git_collector=lambda: {"ok": False, "repos": [], "worktrees": [], "error": "git discovery failed"},
+            agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
+            github_collector=lambda: {"ok": True, "prs": []},
+            now_iso="2026-12-11T01:10:00Z",
+        )
+        self.assertIn("git discovery failed", ref_git_fail["warnings"])
+        cache2, _ = load_json_safe(os.path.join(self.state_dir, RADAR_CACHE_FILE), dict)
+        self.assertTrue(cache2["sources"]["rex"]["ok"])
+        self.assertFalse(cache2["sources"]["git"]["ok"])
+        self.assertEqual([w["id"] for w in cache2["worktrees"]], ["wt-keep"])
+        self.assertEqual([r["id"] for r in cache2["repos"]], ["r1"])
 
     def test_match_worktree_priority_and_locked_waiting_review_protection(self):
         wt_a = os.path.join(self.root, "wt-a")
@@ -552,15 +617,17 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         with mock.patch.object(radar, "list_employees", side_effect=_racy_list_employees):
             ref = refresh_radar(
                 self.ctx,
-                orca_collector=lambda: {
+                rex_collector=lambda: {"ok": True, "sessions": [], "blocks": []},
+                git_collector=lambda: {
                     "ok": True,
+                    "repos": [],
                     "worktrees": [
-                        {"id": "wt-1", "path": wt_a, "branchShort": "b1", "agents": [], "liveTerminalCount": 0},
-                        {"id": "wt-2", "path": wt_b, "branchShort": "b2", "agents": [], "liveTerminalCount": 0},
+                        {"id": "wt-1", "path": wt_a, "branchShort": "b1"},
+                        {"id": "wt-2", "path": wt_b, "branchShort": "b2"},
                     ],
                 },
                 agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
-                gh_collector=lambda: {"ok": True, "prs": []},
+                github_collector=lambda: {"ok": True, "prs": []},
                 now_iso="2026-12-11T02:00:00Z",
             )
 
@@ -591,9 +658,10 @@ class TestPrCommentsAndRadar(unittest.TestCase):
                 scope="author",
                 repo="acme/app",
                 fetch_required_checks=False,
-                orca_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
+                rex_collector=lambda: {"ok": True, "sessions": [], "blocks": []},
+                git_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
                 agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
-                gh_collector=_gh,
+                github_collector=_gh,
                 now_iso="2026-12-11T03:00:00Z",
             )
             self.assertTrue(ref["ok"])
@@ -608,9 +676,10 @@ class TestPrCommentsAndRadar(unittest.TestCase):
                 scope="author",
                 repo="acme/app",
                 fetch_required_checks=False,
-                orca_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
+                rex_collector=lambda: {"ok": True, "sessions": [], "blocks": []},
+                git_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
                 agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
-                gh_collector=_gh,
+                github_collector=_gh,
                 now_iso="2026-12-11T03:05:00Z",
             )
             self.assertTrue(brief["ok"])
@@ -670,13 +739,16 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         ]
         worktrees = [
             {"id": "wt-clean", "repoId": "repo-app", "path": "/work/wt-clean", "branchShort": "feat/clean", "linkedPR": {"number": 10}, "remotes": ["acme/app"]},
-            {"id": "wt-missing-link", "repoId": "repo-app", "path": "/work/wt-missing", "branchShort": "feat/unlinked-pr", "linkedPR": None, "remotes": ["acme/app"]},
+            # D1 natural (repo, branch) unique match without linkedPR -> linkMismatch is False!
+            {"id": "wt-natural", "repoId": "repo-app", "path": "/work/wt-natural", "branchShort": "feat/unlinked-pr", "linkedPR": None, "githubRepo": "acme/app", "remotes": ["acme/app"]},
             {"id": "wt-wrong-link", "repoId": "repo-app", "path": "/work/wt-wrong", "branchShort": "feat/wrong-link", "linkedPR": {"number": 999}, "remotes": ["acme/app"]},
             # Should be filtered from unlinkedWorktrees:
             {"id": "wt-main", "repoId": "repo-web", "path": "/work/main", "branchShort": "main", "isMainWorktree": False},
             {"id": "wt-master", "repoId": "repo-web", "path": "/work/master", "branchShort": "master"},
             {"id": "wt-default", "repoId": "repo-app", "path": "/work/dev", "branchShort": "develop"},
             {"id": "wt-is-main", "repoId": "repo-app", "path": "/work/is-main", "branchShort": "custom-base", "isMainWorktree": True},
+            {"id": "wt-bare", "repoId": "repo-app", "path": "/work/bare.git", "branchShort": "feat/bare", "isBare": True},
+            {"id": "wt-nopr-flag", "repoId": "repo-app", "path": "/work/nopr", "branchShort": "feat/nopr", "noPr": True},
             {"id": "wt-archived", "repoId": "repo-app", "path": "/work/arch", "branchShort": "feat/old", "isArchived": True},
             {"id": "wt-tmp", "repoId": "repo-app", "path": "/tmp/scratch-wt", "branchShort": "feat/scratch"},
             {"id": "wt-priv-tmp", "repoId": "repo-app", "path": "/private/tmp/scratch-2", "branchShort": "feat/scratch2"},
@@ -695,13 +767,15 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         self.assertEqual(by_num[10]["requiredChecksState"], "passed")
         self.assertEqual(by_num[10]["prActionState"], "ready_to_merge")
 
-        self.assertEqual(by_num[11]["worktree"]["id"], "wt-missing-link")
-        self.assertTrue(by_num[11]["linkMismatch"])
+        self.assertEqual(by_num[11]["worktree"]["id"], "wt-natural")
+        self.assertFalse(by_num[11]["linkMismatch"])
+        self.assertIsNone(by_num[11]["linkMismatchReason"])
         self.assertEqual(by_num[11]["requiredChecksState"], "failed")
         self.assertEqual(by_num[11]["prActionState"], "needs_ci")
 
         self.assertEqual(by_num[12]["worktree"]["id"], "wt-wrong-link")
         self.assertTrue(by_num[12]["linkMismatch"])
+        self.assertIn("#999", by_num[12]["linkMismatchReason"])
         self.assertEqual(by_num[12]["requiredChecksState"], "none")
         self.assertEqual(by_num[12]["prActionState"], "needs_conflict")
 
@@ -736,21 +810,36 @@ class TestPrCommentsAndRadar(unittest.TestCase):
             ),
             "mergeable": "CONFLICTING",
         }
-        orca_payload = {
+        git_payload = {
             "ok": True,
-            "repos": [{"id": "r1", "nameWithOwner": "acme/app", "defaultBranch": "main"}],
+            "repos": [{"id": "r1", "githubRepo": "acme/app", "defaultBranch": "main"}],
             "worktrees": [
-                {"id": "wt-88", "repoId": "r1", "path": "/work/wt-88", "branchShort": "feat/conflict", "remotes": ["acme/app"], "agents": [], "liveTerminalCount": 0},
-                {"id": "wt-orphan", "repoId": "r1", "path": "/work/wt-orphan", "branchShort": "feat/orphan", "dirtyCount": 2, "agents": [], "liveTerminalCount": 0},
+                {
+                    "id": "wt-88",
+                    "repoId": "r1",
+                    "path": "/work/wt-88",
+                    "branchShort": "feat/conflict",
+                    "remotes": ["acme/app"],
+                    "linkedPR": {"number": 777},
+                },
+                {
+                    "id": "wt-orphan",
+                    "repoId": "r1",
+                    "path": "/work/wt-orphan",
+                    "branchShort": "feat/orphan",
+                    "dirtyCount": 2,
+                },
             ],
         }
+        rex_payload = {"ok": True, "sessions": [], "blocks": []}
         agy_payload = {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}}
 
         wb_brief = build_brief(
             self.ctx,
-            orca_collector=lambda: orca_payload,
+            rex_collector=lambda: rex_payload,
+            git_collector=lambda: git_payload,
             agy_collector=lambda: agy_payload,
-            gh_collector=lambda: {"ok": True, "prs": [pr_conflict]},
+            github_collector=lambda: {"ok": True, "prs": [pr_conflict]},
             now_iso="2026-12-11T04:00:00Z",
         )
         self.assertTrue(wb_brief["ok"])
@@ -779,16 +868,17 @@ class TestPrCommentsAndRadar(unittest.TestCase):
         self.assertIn("Employee [E-010] Blocked worker", md)
         self.assertIn("required CI failed", md)
         self.assertIn("merge conflict", md)
-        self.assertIn("linkedPR is missing/mismatched", md)
+        self.assertIn("link mismatch", md)
 
         # Lightweight mode markdown omits Workbench Summary and keeps Needs Human at bottom
         with tempfile.TemporaryDirectory() as lw_cwd, tempfile.TemporaryDirectory() as lw_state:
             lw_ctx = WorkbenchContext(root=None, has_workbench=False, state_dir=lw_state, cwd=lw_cwd)
             lw_brief = build_brief(
                 lw_ctx,
-                orca_collector=lambda: orca_payload,
+                rex_collector=lambda: rex_payload,
+                git_collector=lambda: git_payload,
                 agy_collector=lambda: agy_payload,
-                gh_collector=lambda: {"ok": True, "prs": [pr_conflict]},
+                github_collector=lambda: {"ok": True, "prs": [pr_conflict]},
                 now_iso="2026-12-11T04:05:00Z",
             )
             self.assertTrue(lw_brief["ok"])
@@ -825,13 +915,393 @@ class TestPrCommentsAndRadar(unittest.TestCase):
                 "prs": [],
                 "unlinkedWorktrees": [],
                 "needsHuman": [{"label": "Check failed"}],
-                "warnings": ["gh_cli_timeout", "orca_partial_warning"],
+                "warnings": ["gh_cli_timeout", "rex_partial_warning"],
             }
         )
         self.assertIn("## Warnings", warn_md)
         self.assertIn("- gh_cli_timeout", warn_md)
-        self.assertIn("- orca_partial_warning", warn_md)
+        self.assertIn("- rex_partial_warning", warn_md)
         self.assertTrue(0 <= warn_md.find("## Warnings") < warn_md.rfind("## Needs Human"))
+
+    def test_reconcile_ambiguous_candidates_and_fork_pr_guard(self):
+        prs = [
+            # Same-repo ambiguous branch match (2 worktrees with feat/dup in acme/app)
+            _make_pr(repo="acme/app", number=201, branch="feat/dup"),
+            # No-remote worktrees must NOT auto-match by branch name alone
+            _make_pr(repo="acme/other", number=202, branch="feat/cross"),
+            _make_pr(repo="acme/other", number=206, branch="feat/single-no-remote"),
+            _make_pr(repo="acme/app", number=207, branch="feat/gitlab-only"),
+            # Fork PR: upstream worktree must NOT match; only fork remote or explicit linkedPR matches
+            {
+                **_make_pr(repo="acme/app", number=203, branch="feat/fork-only", url="https://github.com/acme/app/pull/203"),
+                "headRepository": "contrib/app",
+            },
+            # Fork PR matching fork worktree remote
+            {
+                **_make_pr(repo="acme/app", number=204, branch="feat/fork-matched", url="https://github.com/acme/app/pull/204"),
+                "headRepository": "contrib/app",
+            },
+            # Fork PR matching upstream worktree via explicit linkedPR
+            {
+                **_make_pr(repo="acme/app", number=205, branch="feat/fork-explicit", url="https://github.com/acme/app/pull/205"),
+                "headRepository": "contrib/app",
+            },
+        ]
+        worktrees = [
+            {"id": "wt-dup-a", "path": "/work/dup-a", "branchShort": "feat/dup", "githubRepo": "acme/app", "remotes": ["acme/app"]},
+            {"id": "wt-dup-b", "path": "/work/dup-b", "branchShort": "feat/dup", "githubRepo": "acme/app", "remotes": ["acme/app"]},
+            {"id": "wt-cross-a", "path": "/work/cross-a", "branchShort": "feat/cross"},
+            {"id": "wt-cross-b", "path": "/work/cross-b", "branchShort": "feat/cross"},
+            {"id": "wt-no-remote", "path": "/work/no-remote", "branchShort": "feat/single-no-remote", "remotes": [], "githubRepo": None},
+            {"id": "wt-gitlab", "path": "/work/gitlab", "branchShort": "feat/gitlab-only", "remotes": ["https://gitlab.com/acme/app.git"]},
+            {"id": "wt-upstream-fork", "path": "/work/up-fork", "branchShort": "feat/fork-only", "remotes": ["acme/app"]},
+            {"id": "wt-contrib-fork", "path": "/work/contrib-fork", "branchShort": "feat/fork-matched", "remotes": ["contrib/app"]},
+            {
+                "id": "wt-explicit-fork",
+                "path": "/work/explicit-fork",
+                "branchShort": "feat/fork-explicit",
+                "remotes": ["acme/app"],
+                "linkedPR": {"url": "https://github.com/acme/app/pull/205"},
+            },
+        ]
+
+        res = reconcile_prs_and_worktrees(prs, worktrees)
+        by_num = {p["number"]: p for p in res["prs"]}
+
+        # Ambiguous matches never pick the first candidate and explain conflicting candidates
+        self.assertIsNone(by_num[201]["worktree"])
+        self.assertTrue(by_num[201]["linkMismatch"])
+        self.assertIn("wt-dup-a", by_num[201]["linkMismatchReason"])
+        self.assertIn("wt-dup-b", by_num[201]["linkMismatchReason"])
+
+        # Remote-less or non-GitHub worktrees are never auto-matched by branch alone
+        self.assertIsNone(by_num[202]["worktree"])
+        self.assertFalse(by_num[202]["linkMismatch"])
+        self.assertIsNone(by_num[206]["worktree"])
+        self.assertFalse(by_num[206]["linkMismatch"])
+        self.assertIsNone(by_num[207]["worktree"])
+        self.assertFalse(by_num[207]["linkMismatch"])
+
+        # Fork PR does NOT falsely bind to upstream worktree
+        self.assertIsNone(by_num[203]["worktree"])
+        self.assertFalse(by_num[203]["linkMismatch"])
+
+        # Fork PR binds naturally when worktree remote matches headRepository
+        self.assertEqual(by_num[204]["worktree"]["id"], "wt-contrib-fork")
+        self.assertFalse(by_num[204]["linkMismatch"])
+
+        # Fork PR binds when explicit linkedPR points to it
+        self.assertEqual(by_num[205]["worktree"]["id"], "wt-explicit-fork")
+        self.assertFalse(by_num[205]["linkMismatch"])
+
+    def test_blocked_permission_agent_enters_needs_human_advances_ledger_and_screens_not_cached(self):
+        wt_blk = os.path.join(self.root, "wt-blocked")
+        wt_done = os.path.join(self.root, "wt-done")
+        os.makedirs(wt_blk, exist_ok=True)
+        os.makedirs(wt_done, exist_ok=True)
+
+        upsert_employee(
+            self.root,
+            emp_id="E-101",
+            title="Blocked worker",
+            worktree_id="wt-blk",
+            worktree_path=wt_blk,
+            branch="feat/blocked",
+            status="working",
+        )
+        upsert_employee(
+            self.root,
+            emp_id="E-102",
+            title="Already done worker",
+            worktree_id="wt-done",
+            worktree_path=wt_done,
+            branch="feat/done",
+            status="done",
+        )
+
+        rex_state = {
+            "ok": True,
+            "sessions": [{"sessionId": "s1"}],
+            "blocks": [
+                {
+                    "blockId": "blk-perm-1",
+                    "sessionId": "s1",
+                    "alive": True,
+                    "agentType": "antigravity",
+                    "agentCwd": os.path.realpath(wt_blk),
+                    "programState": "blocked",
+                    "blockedKind": "permission",
+                    "blockedMsg": "Approve destructive command",
+                },
+                {
+                    "blockId": "blk-done-1",
+                    "sessionId": "s1",
+                    "alive": True,
+                    "agentType": "antigravity",
+                    "agentCwd": os.path.realpath(wt_done),
+                    "programState": "error",
+                    "blockedKind": "crash",
+                    "blockedMsg": "Should not reopen done",
+                },
+            ],
+        }
+        git_state = {
+            "ok": True,
+            "repos": [{"id": "r1", "githubRepo": "acme/app"}],
+            "worktrees": [
+                {"id": "wt-blk", "repoId": "r1", "path": wt_blk, "branchShort": "feat/blocked"},
+                {"id": "wt-done", "repoId": "r1", "path": wt_done, "branchShort": "feat/done"},
+            ],
+        }
+        screen_calls: list[str] = []
+
+        def _screen_reader(block_id: str, timeout: int = 8):
+            screen_calls.append(block_id)
+            return {"ok": True, "blockId": block_id, "lines": ["EPHEMERAL_SCREEN_LINE_SECRET"], "lineCount": 1}
+
+        brief = build_brief(
+            self.ctx,
+            with_screens=True,
+            rex_collector=lambda: rex_state,
+            git_collector=lambda: git_state,
+            agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
+            github_collector=lambda: {"ok": True, "prs": []},
+            screen_reader=_screen_reader,
+            now_iso="2026-12-11T06:00:00Z",
+        )
+        self.assertTrue(brief["ok"])
+        self.assertEqual(set(screen_calls), {"blk-perm-1", "blk-done-1"})
+        self.assertIn("wt-blk", brief["refresh"]["screenTails"])
+
+        # Raw screen tail MUST NOT be persisted to radar_cache.json
+        with open(os.path.join(self.state_dir, RADAR_CACHE_FILE), encoding="utf-8") as fh:
+            cache_raw = fh.read()
+        self.assertNotIn("EPHEMERAL_SCREEN_LINE_SECRET", cache_raw)
+        self.assertNotIn("screenTail", cache_raw)
+
+        # Ledger advanced E-101 -> needs_human, preserved E-102 terminal status done
+        emps = {e["id"]: e for e in list_employees(self.root)}
+        self.assertEqual(emps["E-101"]["status"], "needs_human")
+        self.assertEqual(emps["E-102"]["status"], "done")
+
+        # Both brief and summarize_radar report blocked(permission) in Needs Human
+        nh_labels = [nh["label"] for nh in brief["needsHuman"]]
+        self.assertTrue(any("permission" in lb and "Approve destructive command" in lb for lb in nh_labels))
+
+        summary = summarize_radar(self.ctx, mode="full", now_iso="2026-12-11T06:01:00Z")
+        sum_nh_labels = [nh["label"] for nh in summary["needsHuman"]]
+        self.assertTrue(any("permission" in lb and "Approve destructive command" in lb for lb in sum_nh_labels))
+
+    def test_brief_and_summary_include_mailbox_summary_with_zero_body_leak(self):
+        wt_mail = os.path.join(self.root, "wt-mail")
+        os.makedirs(wt_mail, exist_ok=True)
+        reg = mailbox.register_endpoint(
+            self.state_dir,
+            worktree_path=wt_mail,
+            agent="antigravity",
+            employee_id="E-200",
+            rex_block_id="blk-mail-1",
+            rex_session="s-mail",
+        )
+        ep_addr = reg["endpoint"]["address"]
+        emp_env = reg["env"]
+
+        secret_to_emp = "SECRET_TASK_BODY_NEVER_LEAK_EMP"
+        secret_to_sec = "SECRET_REPLY_BODY_NEVER_LEAK_SEC"
+        mailbox.send_message(self.state_dir, to=ep_addr, text=secret_to_emp, task="review")
+        mailbox.send_message(
+            self.state_dir,
+            to="secretary",
+            text=secret_to_sec,
+            task="report",
+            caller_env=emp_env,
+            caller_cwd=wt_mail,
+        )
+
+        brief = build_brief(
+            self.ctx,
+            rex_collector=lambda: {"ok": True, "sessions": [], "blocks": []},
+            git_collector=lambda: {"ok": True, "repos": [], "worktrees": []},
+            agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
+            github_collector=lambda: {"ok": True, "prs": []},
+            now_iso="2026-12-11T07:00:00Z",
+        )
+        mb = brief["mailboxSummary"]
+        self.assertIsNotNone(mb)
+        self.assertEqual(mb["registeredCount"], 1)
+        self.assertEqual(mb["secretaryPendingCount"], 1)
+        self.assertEqual(mb["employeePendingCount"], 1)
+        self.assertFalse(mb["secretaryWatcherActive"])
+
+        md = brief["markdown"]
+        idx_claim = md.find("secretaryctl.py mail claim")
+        idx_pr_sync = md.find("## PR Sync")
+        self.assertTrue(0 <= idx_claim < idx_pr_sync)
+
+        # Zero message body leakage in brief or summarize_radar
+        brief_json = json.dumps(brief, ensure_ascii=False)
+        self.assertNotIn(secret_to_emp, brief_json)
+        self.assertNotIn(secret_to_sec, brief_json)
+
+        summary = summarize_radar(self.ctx, mode="brief", now_iso="2026-12-11T07:01:00Z")
+        self.assertEqual(summary["mailboxSummary"]["secretaryPendingCount"], 1)
+        summary_json = json.dumps(summary, ensure_ascii=False)
+        self.assertNotIn(secret_to_emp, summary_json)
+        self.assertNotIn(secret_to_sec, summary_json)
+
+    def test_refresh_radar_multi_source_git_seeds_and_partial_failure_warning(self):
+        repo_a = os.path.join(self.root, "repo-a")
+        root_b = os.path.join(self.root, "roots-b")
+        emp_wt = os.path.join(self.root, "emp-wt")
+        rex_cwd = os.path.join(self.root, "rex-cwd")
+        agy_cwd = os.path.join(self.root, "agy-cwd")
+        for p in (repo_a, root_b, emp_wt, rex_cwd, agy_cwd):
+            os.makedirs(p, exist_ok=True)
+
+        update_workbench_config(self.root, add_repo=repo_a, add_repo_root=root_b)
+        upsert_employee(self.root, emp_id="E-300", title="Seed emp", worktree_path=emp_wt, status="working")
+
+        captured_git: dict[str, object] = {}
+
+        def _git(*, seed_dirs=None, repo_roots=None, explicit_repos=None, links_state_dir=None, timeout=10):
+            captured_git.update(
+                {
+                    "seed_dirs": list(seed_dirs or []),
+                    "repo_roots": list(repo_roots or []),
+                    "explicit_repos": list(explicit_repos or []),
+                    "links_state_dir": links_state_dir,
+                }
+            )
+            return {"ok": True, "repos": [], "worktrees": []}
+
+        ref = refresh_radar(
+            self.ctx,
+            rex_collector=lambda: {
+                "ok": True,
+                "sessions": [{"sessionId": "s1"}],
+                "blocks": [{"blockId": "b1", "alive": True, "agentCwd": rex_cwd}],
+                "partialFailure": True,
+                "failedSessions": ["s-broken"],
+                "warnings": ["session s-broken timed out"],
+            },
+            git_collector=_git,
+            agy_collector=lambda: {"liveProcessesByCwd": {agy_cwd: [1234]}, "conversations": [], "swarmsByRootId": {}},
+            github_collector=lambda: {"ok": True, "prs": []},
+            now_iso="2026-12-11T08:00:00Z",
+        )
+        self.assertTrue(ref["ok"])
+        self.assertEqual(captured_git["links_state_dir"], self.state_dir)
+        self.assertIn(os.path.realpath(repo_a), captured_git["explicit_repos"])
+        self.assertIn(os.path.realpath(root_b), captured_git["repo_roots"])
+        for expected_seed in (self.ctx.cwd, rex_cwd, agy_cwd, emp_wt):
+            self.assertIn(expected_seed, captured_git["seed_dirs"])
+        self.assertTrue(any("partialFailure" in w and "s-broken" in w for w in ref["warnings"]))
+
+    def test_collect_git_seeds_discovers_workbench_worktrees_and_base_dir(self):
+        import subprocess
+
+        from git_worktrees import discover_git_worktrees
+
+        src_repo = os.path.join(self.root, "external-repo")
+        os.makedirs(src_repo, exist_ok=True)
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        subprocess.run(["git", "-C", src_repo, "init", "-b", "main"], check=True, capture_output=True, env=git_env)
+        with open(os.path.join(src_repo, "README.md"), "w", encoding="utf-8") as fh:
+            fh.write("hi\n")
+        subprocess.run(["git", "-C", src_repo, "add", "README.md"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", src_repo, "commit", "-m", "init"], check=True, capture_output=True, env=git_env)
+
+        wb_wts_dir = os.path.join(self.root, "worktrees")
+        wt_nested = os.path.join(wb_wts_dir, "my-repo", "feat-1")
+        os.makedirs(os.path.dirname(wt_nested), exist_ok=True)
+        subprocess.run(
+            ["git", "-C", src_repo, "worktree", "add", "-b", "feat/wb-wt", wt_nested],
+            check=True,
+            capture_output=True,
+            env=git_env,
+        )
+
+        custom_base = os.path.join(self.root, "custom-wt-base")
+        os.makedirs(custom_base, exist_ok=True)
+        update_workbench_config(self.root, worktree_base_dir=custom_base)
+        cfg = radar._load_config(self.ctx)
+        seed_dirs, repo_roots, explicit_repos = radar._collect_git_seeds(self.ctx, cfg, None, None)
+
+        self.assertIn(os.path.abspath(wb_wts_dir), seed_dirs)
+        self.assertIn(os.path.realpath(custom_base), [os.path.realpath(p) for p in seed_dirs])
+
+        disc = discover_git_worktrees(
+            seed_dirs=seed_dirs,
+            repo_roots=repo_roots,
+            explicit_repos=explicit_repos,
+            links_state_dir=self.state_dir,
+        )
+        self.assertTrue(disc["ok"])
+        wt_paths = {w["path"] for w in disc["worktrees"]}
+        self.assertIn(os.path.realpath(wt_nested), wt_paths)
+
+    def test_refresh_radar_forwards_session_to_screen_reader_and_brief_redacts_mail_generation(self):
+        wt_sec = os.path.join(self.root, "wt-sec")
+        os.makedirs(wt_sec, exist_ok=True)
+        secret_gen = "0123456789abcdef0123456789abcdef"
+        upsert_employee(
+            self.root,
+            emp_id="E-400",
+            title="Secret token worker",
+            worktree_id="wt-sec",
+            worktree_path=wt_sec,
+            branch="feat/sec",
+            status="working",
+            mail_generation=secret_gen,
+        )
+
+        screen_calls = []
+
+        def _screen_reader_with_session(block_id, timeout=8, *, session=None):
+            screen_calls.append((block_id, session))
+            return {"ok": True, "blockId": block_id, "lines": ["ok"], "lineCount": 1}
+
+        brief = build_brief(
+            self.ctx,
+            with_screens=True,
+            rex_collector=lambda: {
+                "ok": True,
+                "sessions": [{"sessionId": "session:s-400"}],
+                "blocks": [
+                    {
+                        "blockId": "block:b-400",
+                        "sessionId": "session:s-400",
+                        "alive": True,
+                        "agentType": "antigravity",
+                        "agentCwd": os.path.realpath(wt_sec),
+                        "programState": "working",
+                    }
+                ],
+            },
+            git_collector=lambda: {
+                "ok": True,
+                "repos": [],
+                "worktrees": [{"id": "wt-sec", "path": wt_sec, "branchShort": "feat/sec"}],
+            },
+            agy_collector=lambda: {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
+            github_collector=lambda: {"ok": True, "prs": []},
+            screen_reader=_screen_reader_with_session,
+            now_iso="2026-12-11T09:00:00Z",
+        )
+        self.assertTrue(brief["ok"])
+        self.assertEqual(screen_calls, [("block:b-400", "session:s-400")])
+
+        active_emps = brief["workbench"]["activeEmployees"]
+        self.assertEqual(len(active_emps), 1)
+        self.assertEqual(active_emps[0]["mailGeneration"], "<redacted>")
+        serialized = json.dumps(brief, ensure_ascii=False)
+        self.assertNotIn(secret_gen, serialized)
 
 
 if __name__ == "__main__":

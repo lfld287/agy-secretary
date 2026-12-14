@@ -10,6 +10,65 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 import dispatch_briefs as db  # noqa: E402
+import mailbox as mb  # noqa: E402
+
+
+class TestNoOrcaInDispatchBriefs(unittest.TestCase):
+    def test_source_file_contains_zero_orca_references(self) -> None:
+        src_path = os.path.join(_SCRIPTS, "dispatch_briefs.py")
+        with open(src_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertNotIn("orca", content.lower())
+
+
+class TestDefaultGrantsForTask(unittest.TestCase):
+    def test_default_grants_matrix(self) -> None:
+        self.assertEqual(
+            db.default_grants_for_task("review-pr"),
+            {"edit": False, "commit": False, "push": False, "githubWrite": False},
+        )
+        self.assertEqual(
+            db.default_grants_for_task("custom"),
+            {"edit": False, "commit": False, "push": False, "githubWrite": False},
+        )
+        self.assertEqual(
+            db.default_grants_for_task("fix-ci"),
+            {"edit": True, "commit": True, "push": True, "githubWrite": False},
+        )
+        self.assertEqual(
+            db.default_grants_for_task("fix-conflict"),
+            {"edit": True, "commit": True, "push": True, "githubWrite": False},
+        )
+        self.assertEqual(
+            db.default_grants_for_task("check-comments"),
+            {"edit": True, "commit": True, "push": True, "githubWrite": True},
+        )
+        self.assertEqual(
+            db.default_grants_for_task("create-pr"),
+            {"edit": True, "commit": True, "push": True, "githubWrite": True},
+        )
+
+    def test_overrides_and_validation(self) -> None:
+        self.assertEqual(
+            db.default_grants_for_task("check-comments", {"read_only": True}),
+            {"edit": False, "commit": False, "push": False, "githubWrite": False},
+        )
+        self.assertEqual(
+            db.default_grants_for_task("custom", {"edit": True, "commit": True}),
+            {"edit": True, "commit": True, "push": False, "githubWrite": False},
+        )
+        self.assertEqual(
+            db.default_grants_for_task("fix-ci", {"push": False}),
+            {"edit": True, "commit": True, "push": False, "githubWrite": False},
+        )
+        with self.assertRaises(ValueError):
+            db.default_grants_for_task("unknown-task")
+        with self.assertRaises(mb.MailboxError):
+            db.default_grants_for_task("custom", {"unknownFlag": True})
+        with self.assertRaises(mb.MailboxError):
+            db.default_grants_for_task("custom", {"edit": "yes"})
+        with self.assertRaises(ValueError):
+            db.default_grants_for_task("custom", {"read_only": 1})
 
 
 class TestParsePrSpec(unittest.TestCase):
@@ -158,7 +217,7 @@ class TestBuildTaskBrief(unittest.TestCase):
         with self.assertRaises(ValueError):
             db.build_task_brief(task="unknown-task")
 
-    def test_check_comments_lightweight_vs_workbench(self) -> None:
+    def test_check_comments_lightweight_vs_workbench_and_grant_pruning(self) -> None:
         comments = [
             {
                 "kind": "review_thread",
@@ -178,6 +237,7 @@ class TestBuildTaskBrief(unittest.TestCase):
             worktree=self._sample_wt(),
             comments=comments,
             plugin_root="/opt/plugin",
+            agent="antigravity",
         )
         self.assertIn("check-comments", title)
         self.assertIn("属实", brief_light)
@@ -189,10 +249,28 @@ class TestBuildTaskBrief(unittest.TestCase):
         self.assertIn("reply-comment", brief_light)
         self.assertIn("mark-comment", brief_light)
         self.assertIn("--expected-fingerprint <FINGERPRINT>", brief_light)
+        self.assertIn("mail send --to secretary", brief_light)
         self.assertNotIn("mark-comment --workbench", brief_light)
         self.assertNotIn("employee report", brief_light)
+        self.assertNotIn("orca", brief_light.lower())
 
-        _, brief_wb = db.build_task_brief(
+        # When githubWrite=False, omit GitHub reply commands
+        _, brief_no_gh = db.build_task_brief(
+            task="check-comments",
+            pr=self._sample_pr(),
+            worktree=self._sample_wt(),
+            comments=comments,
+            plugin_root="/opt/plugin",
+            grants={"edit": True, "commit": False, "push": False, "githubWrite": False},
+        )
+        self.assertNotIn("reply-thread", brief_no_gh)
+        self.assertNotIn("reply-comment", brief_no_gh)
+        self.assertIn("严禁 commit", brief_no_gh)
+        self.assertIn("严禁 push", brief_no_gh)
+        self.assertIn("未授予 `githubWrite`", brief_no_gh)
+
+        # Codex with workbench + employee_id includes employee report, not mail send
+        _, brief_codex = db.build_task_brief(
             task="check-comments",
             pr=self._sample_pr(),
             worktree=self._sample_wt(),
@@ -200,10 +278,11 @@ class TestBuildTaskBrief(unittest.TestCase):
             plugin_root="/opt/plugin",
             workbench_root="/tmp/wb",
             employee_id="emp-1",
+            agent="codex",
         )
-        self.assertIn("mark-comment --workbench /tmp/wb", brief_wb)
-        self.assertIn("--expected-fingerprint <FINGERPRINT>", brief_wb)
-        self.assertIn("employee report --workbench /tmp/wb --id emp-1", brief_wb)
+        self.assertIn("mark-comment --workbench /tmp/wb", brief_codex)
+        self.assertIn("employee report --workbench /tmp/wb --id emp-1", brief_codex)
+        self.assertNotIn("mail send --to secretary", brief_codex)
 
         # Missing employee_id still omits employee report
         _, brief_no_emp = db.build_task_brief(
@@ -211,6 +290,7 @@ class TestBuildTaskBrief(unittest.TestCase):
             pr=self._sample_pr(),
             workbench_root="/tmp/wb",
             employee_id=None,
+            agent="codex",
         )
         self.assertNotIn("employee report", brief_no_emp)
 
@@ -226,6 +306,7 @@ class TestBuildTaskBrief(unittest.TestCase):
         self.assertIn("严禁修改代码", brief)
         self.assertIn("严禁 commit", brief)
         self.assertIn("严禁 push", brief)
+        self.assertIn("mail claim", brief)
         self.assertNotIn("employee report", brief)
 
     def test_fix_ci_includes_checks_and_workflow(self) -> None:
@@ -260,14 +341,39 @@ class TestBuildTaskBrief(unittest.TestCase):
         )
         self.assertIn("`release/v2`", brief_override)
 
-    def test_create_pr_includes_orca_set_command(self) -> None:
+    def test_create_pr_uses_gh_and_worktree_link_without_orca(self) -> None:
         _, brief = db.build_task_brief(
             task="create-pr",
             worktree=self._sample_wt(),
             base_branch="main",
+            plugin_root="/opt/plugin",
         )
-        self.assertIn("orca worktree set --worktree id:wt-42 --pr <num> --json", brief)
+        self.assertNotIn("orca", brief.lower())
+        self.assertIn("gh pr create", brief)
+        self.assertIn("worktree link --worktree /tmp/worktrees/fix-parser --pr <PR_URL>", brief)
+        self.assertNotIn("worktree link --workbench", brief)
         self.assertIn("plan -> work -> cross review", brief)
+
+        _, brief_wb = db.build_task_brief(
+            task="create-pr",
+            worktree=self._sample_wt(),
+            base_branch="main",
+            plugin_root="/opt/plugin",
+            workbench_root="/tmp/wb",
+        )
+        self.assertIn(
+            "worktree link --workbench /tmp/wb --worktree /tmp/worktrees/fix-parser --pr <PR_URL>",
+            brief_wb,
+        )
+
+        _, brief_no_gh = db.build_task_brief(
+            task="create-pr",
+            worktree=self._sample_wt(),
+            base_branch="main",
+            grants={"edit": True, "commit": True, "push": True, "githubWrite": False},
+        )
+        self.assertNotIn("gh pr create --base", brief_no_gh)
+        self.assertIn("严禁执行 `gh pr create`", brief_no_gh)
 
     def test_custom_requires_non_empty_instruction(self) -> None:
         with self.assertRaises(ValueError):
@@ -277,13 +383,51 @@ class TestBuildTaskBrief(unittest.TestCase):
             task="custom",
             worktree=self._sample_wt(),
             instruction="Run benchmark and summarize.",
+            agent="codex",
         )
         self.assertIn("Run benchmark and summarize.", brief)
         self.assertNotIn("employee report", brief)
 
 
-class TestFormatEmployeePrompt(unittest.TestCase):
-    def test_antigravity_launch_vs_reuse_and_other_agents(self) -> None:
+class TestBootstrapAndEmployeePrompt(unittest.TestCase):
+    def test_agy_bootstrap_prompt_is_fixed_and_leaks_zero_sentinels(self) -> None:
+        self.assertEqual(
+            db.EMPLOYEE_PROTOCOL_RELPATH,
+            os.path.join("skills", "secretary", "references", "employee.md"),
+        )
+        emp_ref_path = f"/opt/plugin/{db.EMPLOYEE_PROTOCOL_RELPATH}"
+        prompt = db.format_agy_bootstrap_prompt(
+            "/opt/plugin/scripts/secretaryctl.py",
+            state_dir="/tmp/state",
+            skill_path=emp_ref_path,
+            use_swarm=True,
+        )
+        self.assertIn("/opt/plugin/skills/secretary/references/employee.md", prompt)
+        self.assertNotIn("skills/employee/SKILL.md", prompt)
+        self.assertIn("mail claim", prompt)
+        self.assertIn("grants", prompt)
+        self.assertIn("/swarm", prompt)
+        self.assertIn("mail send --to secretary", prompt)
+        self.assertIn("mail watch", prompt)
+        self.assertIn("WaitMsBeforeAsync=500", prompt)
+        self.assertIn("IsDaemon=false", prompt)
+        self.assertNotIn("orca", prompt.lower())
+
+        prompt_no_swarm = db.format_agy_bootstrap_prompt(
+            "/opt/plugin/scripts/secretaryctl.py",
+            state_dir="/tmp/state",
+            skill_path=None,
+            use_swarm=False,
+        )
+        self.assertNotIn("/swarm", prompt_no_swarm)
+        self.assertNotIn("employee.md", prompt_no_swarm)
+
+        self.assertEqual(
+            db.FIXED_REX_WAKE_MESSAGE,
+            "工作台有新信件，请运行本插件的 secretaryctl.py mail claim 领取并处理。",
+        )
+
+    def test_format_employee_prompt_for_codex_claude_and_agy(self) -> None:
         brief = "## 任务: Demo\n请完成验证。"
         opener = db.build_swarm_launch_opener(brief)
         self.assertIn("/swarm", opener)
@@ -294,23 +438,15 @@ class TestFormatEmployeePrompt(unittest.TestCase):
         ag_launch = db.format_employee_prompt(
             brief,
             agent="antigravity",
-            route_mode="launch",
+            route_mode="rex_launch",
             plugin_root="/opt/agy-fleet",
         )
         self.assertIn("/swarm", ag_launch)
         self.assertIn("/opt/agy-fleet/rules/swarm-addon.md", ag_launch)
         self.assertTrue(ag_launch.endswith(brief))
 
-        ag_reuse = db.format_employee_prompt(
-            brief,
-            agent="antigravity",
-            route_mode="reuse",
-        )
-        self.assertNotIn("SKILL.md", ag_reuse)
-        self.assertIn(brief, ag_reuse)
-
         for other_agent in ("codex", "claude"):
-            for mode in ("launch", "reuse"):
+            for mode in ("rex_launch", "reuse"):
                 with self.subTest(agent=other_agent, mode=mode):
                     self.assertEqual(
                         db.format_employee_prompt(brief, agent=other_agent, route_mode=mode),

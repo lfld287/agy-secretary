@@ -1,6 +1,6 @@
 # PR 评论分诊与闭环参考（Secretary 内置）
 
-所有 PR 评论同步、派单、状态机与回复动作均通过 `secretaryctl.py` 完成。以下命令中 `--workbench` 均为可选（在已初始化工作台目录中自动检测 `.secretary/workbench.json`）。
+所有 PR 评论同步、派单、双向信箱回收、状态机与回复动作均通过 `secretaryctl.py` 完成。以下命令中 `--workbench` 均为可选（在已初始化工作台目录中自动检测 `.secretary/workbench.json`）。
 
 ## 1. 只读同步与列表查看
 
@@ -30,13 +30,20 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr mark-comment \
   [--note "<原因与摘要>"]
 ```
 
-## 4. 派发 worktree Swarm 修复 vs 转人工
+## 4. 经 Rex + 双向信箱派发修复 vs 转人工
 
-秘书本人**严禁**读目标仓库代码 diff 或直接修代码，应通过顶层 `dispatch` 向对应 worktree 的 `agy swarm` 派单（不确定时可先加 `--dry-run` 预演）：
+秘书本人**严禁**读目标仓库代码 diff、直接修代码、直接 `git worktree add|remove` 或 `rex send` 敲键盘。若本地 Git worktree 尚未绑定 PR，先用 `worktree link` 绑定，再通过顶层 `dispatch` 派单（不确定时先加 `--dry-run` 预演；仅需核实不改码时加 `--read-only`，允许本地验证但禁止推送时加 `--no-push`）：
 
 ```bash
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py dispatch --pr <PR_SPEC> --task check-comments [--thread-id <PRRT_...>] [--comment-id <IC_...>] [--dry-run]
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py worktree link --worktree <selector> --pr <PR_SPEC>
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py dispatch --pr <PR_SPEC> --task check-comments \
+  [--thread-id <PRRT_...>] [--comment-id <IC_...>] [--read-only | --no-push] [--queue] [--dry-run]
 ```
+
+派单后按双向信箱闭环回收结果：
+1. 等待 `antigravity` 员工回报时，用 `run_command(WaitMsBeforeAsync=500, IsDaemon=false)` 挂起 `python3 <PLUGIN_ROOT>/scripts/secretaryctl.py mail watch`。
+2. 唤醒后执行 `python3 <PLUGIN_ROOT>/scripts/secretaryctl.py mail claim` 读取员工实证（绝不从终端屏幕猜结果）。
+3. 若需补充核查或放开下一阶段权限，用 `mail send --to <E-xxx|addr> --text "..."` 追问（底层默认全只读，按需显式传 `--edit`/`--commit`/`--push`/`--github-write`）。
 
 下游遵循 **`plan -> work -> cross review`** 及三项核查门禁：
 1. 核实评论指出的问题在代码/diff 中属实；
@@ -45,7 +52,7 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py dispatch --pr <PR_SPEC> --task che
 
 ### 分流结果处理
 
-- **三项均满足**：下游 worktree Swarm 完成最小化修复、验证与交叉审查并 `git commit` + `git push` 后，按类型回写：
+- **三项均满足**：下游 worktree 员工在授权内完成最小化修复、验证与交叉审查并 `git commit` + `git push`，经 `mail claim` 核实回传实证后，按类型回写：
   - `ReviewThread`（`PRRT_...`）：
     ```bash
     python3 <PLUGIN_ROOT>/scripts/secretaryctl.py pr reply-thread --thread-id <PRRT_...> --body "<修复说明与 commit>" --resolve
@@ -73,7 +80,7 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py dispatch --pr <PR_SPEC> --task che
 | 状态 | 含义 | 是否终态 |
 | --- | --- | --- |
 | `pending` | 新发现待分诊 | 否 |
-| `dispatched` | 已派发下游 worktree Swarm | 否 |
+| `dispatched` | 已派发下游 worktree 员工 | 否 |
 | `awaiting_reviewer` | 已回复等待 reviewer 确认 | 否 |
 | `needs_human` | 门禁未通过或阻塞，置底人工处理 | 否 |
 | `auto_fixed` | 下游已修复并回写 | 是（受终态保护） |

@@ -23,6 +23,7 @@ query($q: String!, $after: String) {
         isDraft
         headRefName
         headRefOid
+        headRepository { nameWithOwner }
         baseRefName
         mergeable
         mergeStateStatus
@@ -236,6 +237,7 @@ def _collect_scope(
                     "isDraft": bool(node.get("isDraft")),
                     "headRefName": node.get("headRefName"),
                     "headRefOid": node.get("headRefOid"),
+                    "headRepository": (node.get("headRepository") or {}).get("nameWithOwner"),
                     "baseRefName": node.get("baseRefName"),
                     "mergeable": node.get("mergeable"),
                     "mergeStateStatus": node.get("mergeStateStatus"),

@@ -19,6 +19,7 @@ CTL_PATH = os.path.join(SCRIPTS_DIR, "secretaryctl.py")
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
+import mailbox  # noqa: E402
 import secretaryctl  # noqa: E402
 import workbench  # noqa: E402
 
@@ -40,6 +41,8 @@ class TestSecretaryCli(unittest.TestCase):
             },
         )
         self._env_patch.start()
+        for key in ("AGY_SECRETARY_ROOT", "AGY_SECRETARY_ID", "AGY_SECRETARY_GENERATION"):
+            os.environ.pop(key, None)
 
     def tearDown(self) -> None:
         self._env_patch.stop()
@@ -64,18 +67,70 @@ class TestSecretaryCli(unittest.TestCase):
         self.assertTrue(out.strip(), f"Expected JSON stdout, got empty. stderr={err!r}")
         return rc, json.loads(out)
 
-    def _run_subproc(self, argv: list[str], cwd: str) -> tuple[int, str, str]:
+    def _run_subproc(
+        self,
+        argv: list[str],
+        cwd: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+        stdin_text: str | None = None,
+    ) -> tuple[int, str, str]:
         env = os.environ.copy()
+        for key in ("AGY_SECRETARY_ROOT", "AGY_SECRETARY_ID", "AGY_SECRETARY_GENERATION"):
+            env.pop(key, None)
         env["AGY_SECRETARY_STATE_DIR"] = self.state_dir
         env["HOME"] = self.base_dir
+        if extra_env:
+            env.update(extra_env)
         proc = subprocess.run(
-            [sys.executable, CTL_PATH, *argv],
+            [sys.executable, "-B", CTL_PATH, *argv],
             cwd=cwd,
             env=env,
+            input=stdin_text,
             capture_output=True,
             text=True,
         )
         return proc.returncode, proc.stdout, proc.stderr
+
+    def _run_subproc_json(
+        self,
+        argv: list[str],
+        cwd: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+        stdin_text: str | None = None,
+    ) -> tuple[int, dict, str]:
+        rc, out, err = self._run_subproc(argv, cwd=cwd, extra_env=extra_env, stdin_text=stdin_text)
+        self.assertTrue(out.strip(), f"Expected JSON stdout, got empty. rc={rc} stderr={err!r}")
+        return rc, json.loads(out), out
+
+    def _init_git_repo_with_worktree(self, name: str = "demo-repo") -> tuple[str, str]:
+        repo_dir = os.path.join(self.base_dir, name)
+        wt_dir = os.path.join(self.base_dir, f"{name}-wt")
+        os.makedirs(repo_dir, exist_ok=True)
+        git_env = os.environ.copy()
+        git_env.update(
+            {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+        )
+        for cmd in (
+            ["git", "init", "-b", "main"],
+            ["git", "remote", "add", "origin", "https://github.com/acme/demo-repo.git"],
+        ):
+            subprocess.run(cmd, cwd=repo_dir, env=git_env, check=True, capture_output=True, text=True)
+        with open(os.path.join(repo_dir, "README.md"), "w", encoding="utf-8") as fh:
+            fh.write("# demo\n")
+        for cmd in (
+            ["git", "add", "README.md"],
+            ["git", "commit", "-m", "init"],
+            ["git", "worktree", "add", "-b", "feat/test", wt_dir],
+        ):
+            subprocess.run(cmd, cwd=repo_dir, env=git_env, check=True, capture_output=True, text=True)
+        return os.path.realpath(repo_dir), os.path.realpath(wt_dir)
 
     # ------------------------------------------------------------------
     # Removed commands must fail with exit code 2
@@ -361,10 +416,12 @@ class TestSecretaryCli(unittest.TestCase):
         self.assertTrue(cfg_data["data"]["hasWorkbench"])
         self.assertEqual(cfg_data["data"]["root"], self.wb_dir)
 
-        # config set
+        # config set (--orca deprecated alias maps to capabilities.rex with warning)
         rc, data = self._run_json(["config", "set", "--orca", "off", "--archive-days", "7"], cwd=self.wb_dir)
         self.assertEqual(rc, 0)
-        self.assertFalse(data["data"]["capabilities"]["orca"])
+        self.assertFalse(data["data"]["capabilities"]["rex"])
+        self.assertNotIn("orca", data["data"]["capabilities"])
+        self.assertTrue(any("orca" in w.lower() for w in data["warnings"]))
         self.assertEqual(data["data"]["archiveAfterDays"], 7)
 
         # item add/update/list should NOT call render_views (DASHBOARD.md not created yet)
@@ -415,6 +472,631 @@ class TestSecretaryCli(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(data["status"], "reported")
         self.assertEqual(data["data"]["status"], "done")
+
+    # ------------------------------------------------------------------
+    # Wave 3A: config set (rex/mailbox/orca conflict/git/agy-args)
+    # ------------------------------------------------------------------
+
+    def test_config_set_rex_mailbox_git_and_orca_conflict_subprocess(self) -> None:
+        workbench.init_workbench(self.wb_dir)
+        roots_dir = os.path.join(self.base_dir, "code_roots")
+        repo_dir = os.path.join(self.base_dir, "single_repo")
+        wt_base = os.path.join(self.base_dir, "custom_worktrees")
+        os.makedirs(roots_dir, exist_ok=True)
+        os.makedirs(repo_dir, exist_ok=True)
+        os.makedirs(wt_base, exist_ok=True)
+
+        rc, data, _ = self._run_subproc_json(
+            [
+                "config",
+                "set",
+                "--rex",
+                "on",
+                "--mailbox",
+                "off",
+                "--rex-session",
+                "dev-session",
+                "--rex-fallback-wake",
+                "on",
+                "--agy-args=--model gemini --verbose",
+                "--agy-args=--foo,--bar",
+                "--add-repo-root",
+                roots_dir,
+                "--add-repo",
+                repo_dir,
+                "--worktree-base",
+                wt_base,
+            ],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        cfg = data["data"]
+        self.assertTrue(cfg["capabilities"]["rex"])
+        self.assertFalse(cfg["capabilities"]["mailbox"])
+        self.assertEqual(cfg["rex"]["defaultSession"], "dev-session")
+        self.assertTrue(cfg["rex"]["fallbackWakeOnIdle"])
+        self.assertEqual(cfg["rex"]["agyArgs"], ["--model", "gemini", "--verbose", "--foo", "--bar"])
+        self.assertIn(os.path.realpath(roots_dir), cfg["git"]["repoRoots"])
+        self.assertIn(os.path.realpath(repo_dir), cfg["git"]["repos"])
+        self.assertEqual(cfg["git"]["worktreeBaseDir"], os.path.realpath(wt_base))
+
+        # Clear rex-session and worktree-base with empty string, remove repo root/repo
+        rc, data, _ = self._run_subproc_json(
+            [
+                "config",
+                "set",
+                "--rex-session",
+                "",
+                "--worktree-base",
+                "",
+                "--remove-repo-root",
+                roots_dir,
+                "--remove-repo",
+                repo_dir,
+            ],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        cfg = data["data"]
+        self.assertIsNone(cfg["rex"]["defaultSession"])
+        self.assertIsNone(cfg["git"]["worktreeBaseDir"])
+        self.assertEqual(cfg["git"]["repoRoots"], [])
+        self.assertEqual(cfg["git"]["repos"], [])
+
+        # Deprecated --orca alias maps to rex with warning
+        rc, data, _ = self._run_subproc_json(["config", "set", "--orca", "off"], cwd=self.wb_dir)
+        self.assertEqual(rc, 0)
+        self.assertFalse(data["data"]["capabilities"]["rex"])
+        self.assertTrue(any("orca" in w.lower() for w in data["warnings"]))
+
+        # Conflicting --rex and --orca must fail with exit code 2
+        rc, data, _ = self._run_subproc_json(
+            ["config", "set", "--rex", "on", "--orca", "off"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 2)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["status"], "bad_args")
+
+    # ------------------------------------------------------------------
+    # Wave 3A: worktree list & worktree link
+    # ------------------------------------------------------------------
+
+    def test_worktree_list_and_link_subprocess(self) -> None:
+        workbench.init_workbench(self.wb_dir)
+        repo_dir, wt_dir = self._init_git_repo_with_worktree("wt-cli-repo")
+
+        rc, _, _ = self._run_subproc_json(["config", "set", "--add-repo", repo_dir], cwd=self.wb_dir)
+        self.assertEqual(rc, 0)
+
+        # worktree list discovers repo and worktree
+        rc, data, _ = self._run_subproc_json(["worktree", "list"], cwd=self.wb_dir)
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["ok"])
+        wt_paths = {w["path"] for w in data["data"]["worktrees"]}
+        self.assertIn(repo_dir, wt_paths)
+        self.assertIn(wt_dir, wt_paths)
+
+        # link via owner/repo#num
+        rc, data, _ = self._run_subproc_json(
+            ["worktree", "link", "--worktree", wt_dir, "--pr", "acme/demo-repo#123"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["status"], "linked")
+        self.assertEqual(data["data"]["entry"]["pr"]["repo"], "acme/demo-repo")
+        self.assertEqual(data["data"]["entry"]["pr"]["number"], 123)
+        self.assertEqual(data["data"]["entry"]["pr"]["url"], "https://github.com/acme/demo-repo/pull/123")
+
+        # Verify worktree list reflects linkedPR
+        rc, list_data, _ = self._run_subproc_json(["worktree", "list"], cwd=self.wb_dir)
+        self.assertEqual(rc, 0)
+        wt_rec = next(w for w in list_data["data"]["worktrees"] if w["path"] == wt_dir)
+        self.assertEqual(wt_rec["linkedPR"]["number"], 123)
+
+        # link via full PR URL
+        rc, data, _ = self._run_subproc_json(
+            ["worktree", "link", "--worktree", wt_dir, "--pr", "https://github.com/acme/demo-repo/pull/456"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["data"]["entry"]["pr"]["number"], 456)
+
+        # link --no-pr
+        rc, data, _ = self._run_subproc_json(
+            ["worktree", "link", "--worktree", wt_dir, "--no-pr"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["data"]["entry"]["noPr"])
+
+        # link --clear
+        rc, data, _ = self._run_subproc_json(
+            ["worktree", "link", "--worktree", wt_dir, "--clear"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["status"], "cleared")
+        self.assertIsNone(data["data"]["entry"])
+
+        # link via wt_xxx selector (and id:wt_xxx) resolves to real path
+        wt_id = wt_rec["id"]
+        rc, data, _ = self._run_subproc_json(
+            ["worktree", "link", "--worktree", wt_id, "--pr", "acme/demo-repo#789"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["status"], "linked")
+        self.assertEqual(data["data"]["path"], wt_dir)
+        self.assertEqual(data["data"]["entry"]["pr"]["number"], 789)
+
+        # link via id:<wt_id> while omitting --workbench and using AGY_SECRETARY_ROOT fallback
+        wb_state_dir = os.path.join(self.wb_dir, ".secretary")
+        rc, data, _ = self._run_subproc_json(
+            ["worktree", "link", "--worktree", f"id:{wt_id}", "--pr", "acme/demo-repo#790"],
+            cwd=wt_dir,
+            extra_env={"AGY_SECRETARY_ROOT": wb_state_dir},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["data"]["path"], wt_dir)
+        self.assertEqual(data["data"]["entry"]["pr"]["number"], 790)
+
+        # Nonexistent selector returns exit code 2 and does NOT pollute worktree_links.json
+        links_file = os.path.join(wb_state_dir, "worktree_links.json")
+        with open(links_file, "r", encoding="utf-8") as fh:
+            before_links = json.load(fh)
+        rc, bad_data, _ = self._run_subproc_json(
+            ["worktree", "link", "--worktree", "wt_does_not_exist_999", "--pr", "acme/demo-repo#999"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 2)
+        self.assertFalse(bad_data["ok"])
+        self.assertEqual(bad_data["status"], "bad_args")
+        with open(links_file, "r", encoding="utf-8") as fh:
+            after_links = json.load(fh)
+        self.assertEqual(after_links, before_links)
+        self.assertNotIn("wt_does_not_exist_999", json.dumps(after_links))
+
+    # ------------------------------------------------------------------
+    # Wave 3A: mail send / claim / inbox / watch / endpoints
+    # ------------------------------------------------------------------
+
+    def test_mail_bidirectional_subprocess_and_watch_no_leak(self) -> None:
+        workbench.init_workbench(self.wb_dir)
+        wb_state_dir = os.path.join(self.wb_dir, ".secretary")
+        emp_wt = os.path.join(self.base_dir, "emp_worktree")
+        os.makedirs(emp_wt, exist_ok=True)
+
+        workbench.upsert_employee(
+            self.wb_dir,
+            emp_id="E-001",
+            title="Fix tests",
+            status="working",
+            worktree_path=emp_wt,
+        )
+        reg = mailbox.register_endpoint(
+            wb_state_dir,
+            worktree_path=emp_wt,
+            agent="antigravity",
+            employee_id="E-001",
+            rex_block_id="block:emp-1",
+        )
+        emp_env = dict(reg["env"])
+        secret_body = "TOP_SECRET_TASK_BODY_DO_NOT_LEAK_98765"
+
+        secret_gen = reg["endpoint"]["generation"]
+
+        # Secretary sends mail with --edit only (other grants remain False) and redacts generation
+        rc, send_data, send_raw = self._run_subproc_json(
+            ["mail", "send", "--to", "E-001", "--text", secret_body, "--edit"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(send_data["status"], "sent")
+        self.assertEqual(send_data["data"]["deliveryMode"], "mailbox_pending")
+        self.assertFalse(send_data["data"]["watcherActive"])
+        self.assertEqual(send_data["data"]["message"]["generation"], "<redacted>")
+        self.assertNotIn(secret_gen, send_raw)
+        self.assertEqual(
+            send_data["data"]["message"]["grants"],
+            {"edit": True, "commit": False, "push": False, "githubWrite": False},
+        )
+
+        # Employee runs `mail watch` WITHOUT --workbench (auto-resolves AGY_SECRETARY_ROOT)
+        rc, watch_data, watch_raw = self._run_subproc_json(
+            ["mail", "watch", "--timeout", "1", "--poll-interval", "0.1"],
+            cwd=emp_wt,
+            extra_env=emp_env,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(watch_data["status"], "mail_arrived")
+        self.assertEqual(watch_data["data"]["pendingCount"], 1)
+        self.assertNotIn(secret_body, watch_raw)
+        self.assertNotIn(secret_gen, watch_raw)
+
+        # Employee runs `mail claim` WITHOUT --workbench (redacts generation)
+        rc, claim_data, claim_raw = self._run_subproc_json(
+            ["mail", "claim"],
+            cwd=emp_wt,
+            extra_env=emp_env,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(claim_data["data"]["count"], 1)
+        msg = claim_data["data"]["messages"][0]
+        self.assertEqual(msg["text"], secret_body)
+        self.assertEqual(msg["generation"], "<redacted>")
+        self.assertNotIn(secret_gen, claim_raw)
+        self.assertTrue(msg["grants"]["edit"])
+        self.assertFalse(msg["grants"]["push"])
+
+        # Employee runs `mail send --to secretary --status done` WITHOUT --workbench (syncs ledger)
+        rc, reply_data, reply_raw = self._run_subproc_json(
+            ["mail", "send", "--to", "secretary", "--text", "Finished all fixes", "--status", "done"],
+            cwd=emp_wt,
+            extra_env=emp_env,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(reply_data["status"], "sent")
+        self.assertEqual(reply_data["data"]["message"]["generation"], "<redacted>")
+        self.assertNotIn(secret_gen, reply_raw)
+        self.assertEqual(reply_data["data"]["employeeStatus"]["status"], "done")
+        emps = workbench.list_employees(self.wb_dir)
+        self.assertEqual(emps[0]["status"], "done")
+
+        # Secretary inspects inbox and endpoints (zero generation plaintext leakage)
+        rc, inbox_data, inbox_raw = self._run_subproc_json(
+            ["mail", "inbox", "--with", "E-001"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(inbox_data["data"]["count"], 2)
+        self.assertTrue(all(m["grants"] is None and m["historicalOnly"] for m in inbox_data["data"]["messages"]))
+        self.assertTrue(all(m["generation"] == "<redacted>" for m in inbox_data["data"]["messages"]))
+        self.assertNotIn(secret_gen, inbox_raw)
+
+        rc, eps_data, eps_raw = self._run_subproc_json(["mail", "endpoints"], cwd=self.wb_dir)
+        self.assertEqual(rc, 0)
+        self.assertEqual(eps_data["data"]["count"], 1)
+        self.assertEqual(eps_data["data"]["endpoints"][0]["generation"], "<redacted>")
+        self.assertNotIn(secret_gen, eps_raw)
+
+        # Secretary claims employee's reply (redacts generation)
+        rc, sec_claim, sec_claim_raw = self._run_subproc_json(["mail", "claim"], cwd=self.wb_dir)
+        self.assertEqual(rc, 0)
+        self.assertEqual(sec_claim["data"]["count"], 1)
+        self.assertEqual(sec_claim["data"]["messages"][0]["text"], "Finished all fixes")
+        self.assertEqual(sec_claim["data"]["messages"][0]["generation"], "<redacted>")
+        self.assertNotIn(secret_gen, sec_claim_raw)
+
+    def test_mail_send_wake_rex_and_watcher_active(self) -> None:
+        workbench.init_workbench(self.wb_dir)
+        wb_state_dir = os.path.join(self.wb_dir, ".secretary")
+        emp_wt = os.path.join(self.base_dir, "emp_wake_wt")
+        os.makedirs(emp_wt, exist_ok=True)
+        mailbox.register_endpoint(
+            wb_state_dir,
+            worktree_path=emp_wt,
+            agent="antigravity",
+            employee_id="E-010",
+            rex_block_id="block:idle-1",
+            rex_session="sess-wake",
+        )
+
+        # Watcher inactive + --wake-rex => calls wake_idle_rex_block with FIXED_REX_WAKE_MESSAGE & session
+        with (
+            mock.patch("secretaryctl.is_watcher_active", return_value={"active": False}),
+            mock.patch("secretaryctl.collect_agy_state", return_value={"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}, "warnings": []}),
+            mock.patch(
+                "secretaryctl.wake_idle_rex_block",
+                return_value={"ok": True, "status": "woken", "blockId": "block:idle-1", "sent": True, "enterSent": True},
+            ) as m_wake,
+        ):
+            rc, data = self._run_json(
+                ["mail", "send", "--to", "E-010", "--text", "ping 1", "--wake-rex"],
+                cwd=self.wb_dir,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["data"]["deliveryMode"], "mailbox_rex_fallback_wake")
+        m_wake.assert_called_once()
+        self.assertEqual(m_wake.call_args.args[0], "block:idle-1")
+        self.assertEqual(m_wake.call_args.args[1], secretaryctl.FIXED_REX_WAKE_MESSAGE)
+        self.assertEqual(m_wake.call_args.kwargs.get("session"), "sess-wake")
+
+        # Watcher active => deliveryMode=mailbox_watcher, wake_idle_rex_block not called
+        with (
+            mock.patch("secretaryctl.is_watcher_active", return_value={"active": True}),
+            mock.patch("secretaryctl.wake_idle_rex_block") as m_wake_skip,
+        ):
+            rc, data = self._run_json(
+                ["mail", "send", "--to", "E-010", "--text", "ping 2", "--wake-rex"],
+                cwd=self.wb_dir,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["data"]["deliveryMode"], "mailbox_watcher")
+        m_wake_skip.assert_not_called()
+
+    # ------------------------------------------------------------------
+    # Wave 3A: employee screen (--block / --terminal / term_ migration) & retire
+    # ------------------------------------------------------------------
+
+    def test_employee_screen_block_terminal_and_legacy_term_migration(self) -> None:
+        with mock.patch(
+            "secretaryctl.read_terminal_screen_tail",
+            return_value={"ok": True, "blockId": "block:abc", "lines": ["ok"], "lineCount": 1, "error": None},
+        ) as m_read:
+            rc, data = self._run_json(["employee", "screen", "--block", "block:abc", "--lines", "25"], cwd=self.light_dir)
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["warnings"], [])
+        m_read.assert_called_once_with("block:abc", lines=25, session=None)
+
+        # --session forwards cross-session -s argument
+        with mock.patch(
+            "secretaryctl.read_terminal_screen_tail",
+            return_value={"ok": True, "blockId": "block:abc", "lines": ["ok"], "lineCount": 1, "error": None},
+        ) as m_read_sess:
+            rc, data = self._run_json(
+                ["employee", "screen", "--block", "block:abc", "--lines", "15", "--session", "sess-remote"],
+                cwd=self.light_dir,
+            )
+        self.assertEqual(rc, 0)
+        m_read_sess.assert_called_once_with("block:abc", lines=15, session="sess-remote")
+
+        # --terminal alias works with deprecation warning
+        with mock.patch(
+            "secretaryctl.read_terminal_screen_tail",
+            return_value={"ok": True, "blockId": "block:abc", "lines": ["ok"], "lineCount": 1, "error": None},
+        ):
+            rc, data = self._run_json(["employee", "screen", "--terminal", "block:abc"], cwd=self.light_dir)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("--terminal" in w for w in data["warnings"]))
+
+        # Legacy Orca term_ handle returns exit 2 with migration diagnostic to Rex block:
+        for flag in ("--block", "--terminal"):
+            with self.subTest(flag=flag):
+                rc, data, _ = self._run_subproc_json(
+                    ["employee", "screen", flag, "term_legacy123"],
+                    cwd=self.light_dir,
+                )
+                self.assertEqual(rc, 2)
+                self.assertFalse(data["ok"])
+                self.assertIn("block:", data["error"])
+                self.assertTrue(any("block:" in w for w in data["warnings"]))
+
+    def test_employee_retire_subprocess_and_terminal_protection(self) -> None:
+        workbench.init_workbench(self.wb_dir)
+        wb_state_dir = os.path.join(self.wb_dir, ".secretary")
+        wt1 = os.path.join(self.base_dir, "retire_wt_1")
+        wt2 = os.path.join(self.base_dir, "retire_wt_2")
+        os.makedirs(wt1, exist_ok=True)
+        os.makedirs(wt2, exist_ok=True)
+
+        reg1 = mailbox.register_endpoint(wb_state_dir, worktree_path=wt1, employee_id="E-001")
+        reg2 = mailbox.register_endpoint(wb_state_dir, worktree_path=wt2, employee_id="E-002")
+        workbench.upsert_employee(
+            self.wb_dir, emp_id="E-001", title="Active worker", status="working", mail_address=reg1["endpoint"]["address"]
+        )
+        workbench.upsert_employee(
+            self.wb_dir, emp_id="E-002", title="Done worker", status="done", mail_address=reg2["endpoint"]["address"]
+        )
+        mailbox.send_message(wb_state_dir, to="E-001", text="Unclaimed work")
+
+        # Retiring active E-001 returns unclaimed mail and marks ledger employee canceled
+        rc, data, raw = self._run_subproc_json(
+            ["employee", "retire", "--target", "E-001", "--reason", "cleanup"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["status"], "retired")
+        self.assertEqual(data["data"]["returnedCount"], 1)
+        self.assertEqual(data["data"]["endpoint"]["status"], "retired")
+        self.assertEqual(data["data"]["endpoint"]["generation"], "<redacted>")
+        self.assertEqual(data["data"]["employee"]["status"], "canceled")
+        self.assertNotIn(reg1["endpoint"]["generation"], raw)
+
+        # Retiring E-002 (already done) preserves terminal 'done' status
+        rc, data, _ = self._run_subproc_json(
+            ["employee", "retire", "--target", "E-002"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["data"]["endpoint"]["status"], "retired")
+        self.assertEqual(data["data"]["employee"]["status"], "done")
+
+    def test_employee_privilege_isolation_and_bound_conv_id_and_redispatch_retire(self) -> None:
+        workbench.init_workbench(self.wb_dir)
+        wb_state_dir = os.path.join(self.wb_dir, ".secretary")
+        wt_dir = os.path.join(self.base_dir, "emp_iso_wt")
+        os.makedirs(wt_dir, exist_ok=True)
+
+        reg = mailbox.register_endpoint(
+            wb_state_dir,
+            worktree_path=wt_dir,
+            agent="antigravity",
+            employee_id="E-001",
+            rex_block_id="block:iso-1",
+            rex_session="sess-iso",
+        )
+        addr = reg["endpoint"]["address"]
+        secret_gen = reg["endpoint"]["generation"]
+        emp_env = dict(reg["env"])
+
+        # Ledger has completed E-001 and active E-002 sharing the same mailAddress
+        workbench.upsert_employee(
+            self.wb_dir,
+            emp_id="E-001",
+            title="Order 1",
+            status="done",
+            mail_address=addr,
+            mail_generation=secret_gen,
+            worktree_path=wt_dir,
+        )
+        workbench.upsert_employee(
+            self.wb_dir,
+            emp_id="E-002",
+            title="Order 2",
+            status="working",
+            mail_address=addr,
+            mail_generation=secret_gen,
+            worktree_path=wt_dir,
+        )
+        mailbox.update_endpoint_runtime(wb_state_dir, addr, employee_id="E-002")
+
+        # 1. Employee calling secretary-only commands (dispatch / employee retire / mail endpoints) -> auth_error (exit 1)
+        for forbidden_argv in (
+            ["dispatch", "--workbench", self.wb_dir, "--worktree", wt_dir, "--task", "custom", "--instruction", "hi", "--dry-run"],
+            ["employee", "retire", "--workbench", self.wb_dir, "--target", addr],
+            ["mail", "endpoints", "--workbench", self.wb_dir],
+        ):
+            with self.subTest(forbidden_argv=forbidden_argv):
+                rc, data, _ = self._run_subproc_json(forbidden_argv, cwd=wt_dir, extra_env=emp_env)
+                self.assertEqual(rc, 1)
+                self.assertFalse(data["ok"])
+                self.assertEqual(data["status"], "auth_error")
+
+        # 2. Bound coordinatorConversationId rejects employee mail commands when ANTIGRAVITY_CONVERSATION_ID is missing
+        mailbox.bind_coordinator_conversation(wb_state_dir, addr, secret_gen, "coord-conv-locked")
+        for mail_argv in (
+            ["mail", "claim"],
+            ["mail", "inbox"],
+            ["mail", "send", "--to", "secretary", "--text", "bypass attempt"],
+            ["mail", "watch", "--timeout", "0.2"],
+        ):
+            with self.subTest(mail_argv=mail_argv):
+                rc, data, _ = self._run_subproc_json(mail_argv, cwd=wt_dir, extra_env=emp_env)
+                self.assertEqual(rc, 1)
+                self.assertFalse(data["ok"])
+                self.assertEqual(data["status"], "auth_error")
+
+        # 3. With matching ANTIGRAVITY_CONVERSATION_ID: secretary sends to E-002 -> employee claims -> replies done -> updates E-002
+        rc, s_data, s_raw = self._run_subproc_json(
+            ["mail", "send", "--to", "E-002", "--text", "Second order details"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertNotIn(secret_gen, s_raw)
+
+        emp_bound_env = {**emp_env, "ANTIGRAVITY_CONVERSATION_ID": "coord-conv-locked"}
+        rc, c_data, c_raw = self._run_subproc_json(["mail", "claim"], cwd=wt_dir, extra_env=emp_bound_env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(c_data["data"]["count"], 1)
+        self.assertNotIn(secret_gen, c_raw)
+
+        rc, r_data, r_raw = self._run_subproc_json(
+            ["mail", "send", "--to", "secretary", "--status", "done", "--text", "Order 2 done"],
+            cwd=wt_dir,
+            extra_env=emp_bound_env,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(r_data["data"]["employeeStatus"]["id"], "E-002")
+        self.assertEqual(r_data["data"]["employeeStatus"]["status"], "done")
+        self.assertNotIn(secret_gen, r_raw)
+
+        # 4. Now simulate a 3rd active order E-003 on same addr while E-001 and E-002 are done, then retire by addr:
+        # Must cancel E-003 without stopping at older done E-001!
+        workbench.upsert_employee(
+            self.wb_dir,
+            emp_id="E-003",
+            title="Order 3",
+            status="dispatched",
+            mail_address=addr,
+            mail_generation=secret_gen,
+            worktree_path=wt_dir,
+        )
+        mailbox.update_endpoint_runtime(wb_state_dir, addr, employee_id="E-003")
+
+        rc, ret_data, ret_raw = self._run_subproc_json(
+            ["employee", "retire", "--target", addr, "--reason", "stop_order_3"],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(ret_data["data"]["employee"]["id"], "E-003")
+        self.assertEqual(ret_data["data"]["employee"]["status"], "canceled")
+        self.assertNotIn(secret_gen, ret_raw)
+
+        by_id = {e["id"]: e for e in workbench.list_employees(self.wb_dir)}
+        self.assertEqual(by_id["E-001"]["status"], "done")
+        self.assertEqual(by_id["E-002"]["status"], "done")
+        self.assertEqual(by_id["E-003"]["status"], "canceled")
+
+    # ------------------------------------------------------------------
+    # Wave 3A: dispatch extended flags (--read-only / --queue / --wake-rex / --dry-run)
+    # ------------------------------------------------------------------
+
+    def test_dispatch_extended_flags_and_dry_run_subprocess(self) -> None:
+        fake_res = {
+            "ok": True,
+            "status": "dry_run",
+            "exitCode": 0,
+            "task": "fix-ci",
+            "title": "Fix CI",
+            "grants": {"edit": False, "commit": False, "push": False, "githubWrite": False},
+            "warnings": [],
+        }
+        with mock.patch("employee_dispatch.dispatch_employee", return_value=fake_res) as m_disp:
+            rc, data = self._run_json(
+                [
+                    "dispatch",
+                    "--pr",
+                    "acme/app#42",
+                    "--task",
+                    "fix-ci",
+                    "--agent",
+                    "agy",
+                    "--read-only",
+                    "--no-push",
+                    "--edit",
+                    "--queue",
+                    "--wake-rex",
+                    "--rex-session",
+                    "main-sess",
+                    "--dry-run",
+                ],
+                cwd=self.light_dir,
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["ok"])
+        kwargs = m_disp.call_args.kwargs
+        self.assertEqual(kwargs["agent"], "agy")
+        self.assertTrue(kwargs["read_only"])
+        self.assertEqual(kwargs["grants"], {"edit": True, "push": False, "read_only": True})
+        self.assertTrue(kwargs["queue_if_busy"])
+        self.assertTrue(kwargs["wake_rex"])
+        self.assertEqual(kwargs["rex_session"], "main-sess")
+        self.assertTrue(kwargs["dry_run"])
+
+        # Real subprocess dry-run against a real git worktree with registered endpoint (--queue + --read-only)
+        workbench.init_workbench(self.wb_dir)
+        wb_state_dir = os.path.join(self.wb_dir, ".secretary")
+        repo_dir, wt_dir = self._init_git_repo_with_worktree("disp-dry-repo")
+        mailbox.register_endpoint(wb_state_dir, worktree_path=wt_dir, agent="antigravity", employee_id="E-099")
+        rc, _, _ = self._run_subproc_json(["config", "set", "--add-repo", repo_dir], cwd=self.wb_dir)
+        self.assertEqual(rc, 0)
+
+        rc, dry_data, _ = self._run_subproc_json(
+            [
+                "dispatch",
+                "--worktree",
+                wt_dir,
+                "--task",
+                "custom",
+                "--instruction",
+                "Inspect repository health",
+                "--agent",
+                "agy",
+                "--read-only",
+                "--queue",
+                "--wake-rex",
+                "--dry-run",
+            ],
+            cwd=self.wb_dir,
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(dry_data["ok"])
+        self.assertEqual(dry_data["status"], "dry_run")
+        self.assertEqual(
+            dry_data["data"]["grants"],
+            {"edit": False, "commit": False, "push": False, "githubWrite": False},
+        )
 
 
 if __name__ == "__main__":

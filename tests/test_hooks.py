@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
@@ -15,6 +17,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 import hook_dispatcher  # noqa: E402
+import mailbox  # noqa: E402
 import state_store  # noqa: E402
 import workbench  # noqa: E402
 
@@ -26,7 +29,7 @@ class TestHooksJson(unittest.TestCase):
             data = json.load(fh)
         self.assertIn("agy-secretary-guard", data)
         guard = data["agy-secretary-guard"]
-        self.assertEqual(set(guard.keys()), {"PreInvocation", "PreToolUse"})
+        self.assertEqual(set(guard.keys()), {"PreInvocation", "PreToolUse", "Stop"})
 
         self.assertIsInstance(guard["PreInvocation"], list)
         self.assertEqual(len(guard["PreInvocation"]), 1)
@@ -44,6 +47,14 @@ class TestHooksJson(unittest.TestCase):
             "python3 ./scripts/hook_dispatcher.py",
         )
         self.assertEqual(guard["PreToolUse"][0]["hooks"][0]["timeout"], 10)
+
+        self.assertIsInstance(guard["Stop"], list)
+        self.assertEqual(len(guard["Stop"]), 1)
+        self.assertEqual(guard["Stop"][0]["type"], "command")
+        self.assertEqual(
+            guard["Stop"][0]["command"], "python3 ./scripts/hook_dispatcher.py"
+        )
+        self.assertEqual(guard["Stop"][0]["timeout"], 10)
 
 
 class TestHookDispatcher(unittest.TestCase):
@@ -135,12 +146,14 @@ class TestHookDispatcher(unittest.TestCase):
             "import json, sys; sys.path.insert(0, %r); import hook_dispatcher; "
             "r1 = hook_dispatcher.dispatch_hook({'conversationId': 'a', 'hookEventName': 'PreInvocation', 'invocationNum': 0, 'lastUserInput': 'hi', 'artifactDirectoryPath': %r}); "
             "r2 = hook_dispatcher.dispatch_hook({'conversationId': 'a', 'hookEventName': 'PreToolUse', 'artifactDirectoryPath': %r, 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'pytest'}}}); "
-            "print(json.dumps({'r1': r1, 'r2': r2, 'loaded': [m for m in ('shlex', 'workbench', 'state_store') if m in sys.modules]}))"
-        ) % (SCRIPTS_DIR, self.art_dir, self.art_dir)
+            "r3 = hook_dispatcher.dispatch_hook({'conversationId': 'a', 'hookEventName': 'Stop', 'terminationReason': 'NO_TOOL_CALL', 'artifactDirectoryPath': %r}); "
+            "print(json.dumps({'r1': r1, 'r2': r2, 'r3': r3, 'loaded': [m for m in ('shlex', 'workbench', 'state_store', 'mailbox') if m in sys.modules]}))"
+        ) % (SCRIPTS_DIR, self.art_dir, self.art_dir, self.art_dir)
         proc = subprocess.run([sys.executable, "-c", code], text=True, capture_output=True, check=True)
         out = json.loads(proc.stdout)
         self.assertEqual(out["r1"], {})
         self.assertEqual(out["r2"], {"decision": "allow"})
+        self.assertEqual(out["r3"], {})
         self.assertEqual(out["loaded"], [])
 
     def test_only_explicit_first_invocation_can_activate(self) -> None:
@@ -695,6 +708,521 @@ class TestHookDispatcher(unittest.TestCase):
         )
         self.assertEqual(proc_other.returncode, 0)
         self.assertEqual(json.loads(proc_other.stdout), {})
+
+    def _setup_employee_endpoint(self) -> tuple[str, str, dict[str, str], str]:
+        workbench.init_workbench(self.wb_dir)
+        state_dir = os.path.join(self.wb_dir, ".secretary")
+        wt_dir = os.path.join(self.tmp.name, "emp-wt")
+        os.makedirs(wt_dir, exist_ok=True)
+        reg = mailbox.register_endpoint(state_dir, worktree_path=wt_dir, employee_id="E-1")
+        return state_dir, wt_dir, dict(reg["env"]), str(reg["endpoint"]["address"])
+
+    def test_employee_env_isolation_pretooluse_allow_and_reject_secretary(self) -> None:
+        _, wt_dir, emp_env, _ = self._setup_employee_endpoint()
+
+        # Pre-existing secretary_session.json must never be read or written in employee mode
+        self._enter_active()
+        with open(self.session_path, encoding="utf-8") as fh:
+            saved_session = fh.read()
+
+        with mock.patch.dict(os.environ, emp_env, clear=False):
+            for tool_call in (
+                {"name": "write_file", "args": {"Path": os.path.join(wt_dir, "src/app.py")}},
+                {"name": "edit_file", "args": {"Path": os.path.join(wt_dir, "src/app.py")}},
+                {"name": "run_command", "args": {"CommandLine": "git commit -m feat"}},
+                {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                {"name": "swarm", "args": {"action": "add"}},
+            ):
+                res = hook_dispatcher.dispatch_hook(
+                    self._payload("PreToolUse", cwd=wt_dir, toolCall=tool_call)
+                )
+                self.assertEqual(res, {}, f"Employee PreToolUse must return {{}} for {tool_call}")
+
+            # /secretary in employee session is rejected and does not modify session file
+            refusal = hook_dispatcher.dispatch_hook(
+                self._payload(
+                    "PreInvocation",
+                    conversationId="emp-conv-1",
+                    cwd=wt_dir,
+                    invocationNum=0,
+                    lastUserInput="/secretary",
+                )
+            )
+            self.assertIn("injectSteps", refusal)
+            refusal_msg = refusal["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("员工会话", refusal_msg)
+            self.assertNotIn("本轮你是秘书", refusal_msg)
+
+        with open(self.session_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), saved_session)
+
+        # Incomplete/invalid AGY_SECRETARY_* env vars must return {} and never fall back to secretary
+        os.remove(self.session_path)
+        for bad_env in (
+            {"AGY_SECRETARY_ID": "not-hex"},
+            {"AGY_SECRETARY_ROOT": "/tmp"},
+            {"AGY_SECRETARY_GENERATION": ""},
+        ):
+            clean_keys = {k: "" for k in ("AGY_SECRETARY_ID", "AGY_SECRETARY_GENERATION", "AGY_SECRETARY_ROOT")}
+            with mock.patch.dict(os.environ, clean_keys, clear=False):
+                for k in list(clean_keys):
+                    os.environ.pop(k, None)
+                os.environ.update(bad_env)
+                self.assertEqual(
+                    hook_dispatcher.dispatch_hook(
+                        self._payload("PreInvocation", cwd=wt_dir, invocationNum=0, lastUserInput="/secretary")
+                    ),
+                    {},
+                )
+                self.assertEqual(
+                    hook_dispatcher.dispatch_hook(
+                        self._payload(
+                            "PreToolUse",
+                            cwd=wt_dir,
+                            toolCall={"name": "run_command", "args": {"CommandLine": "git commit -m x"}},
+                        )
+                    ),
+                    {},
+                )
+                self.assertFalse(os.path.exists(self.session_path))
+
+    def test_swarm_subagent_isolation_no_steal_no_mail_no_stop(self) -> None:
+        state_dir, wt_dir, emp_env, emp_addr = self._setup_employee_endpoint()
+        mailbox.send_message(state_dir, to=emp_addr, text="SECRET_SUBAGENT_SENTINEL_101", task="fix")
+
+        app_dir = os.path.join(self.tmp.name, "agy_app_data")
+        os.makedirs(app_dir, exist_ok=True)
+        # 1) Subagent recorded in conversation_summaries.db
+        db_path = os.path.join(app_dir, "conversation_summaries.db")
+        con = sqlite3.connect(db_path)
+        con.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT NOT NULL DEFAULT '')"
+        )
+        con.execute(
+            "INSERT INTO conversation_summaries (conversation_id, parent_conversation_id) VALUES (?, ?)",
+            ("sub-db-1", "root-coord-1"),
+        )
+        con.commit()
+        con.close()
+
+        # 2) Subagent recorded in brain/<parent>/.system_generated/swarm/members.json
+        swarm_dir = os.path.join(app_dir, "brain", "root-coord-1", ".system_generated", "swarm")
+        os.makedirs(swarm_dir, exist_ok=True)
+        with open(os.path.join(swarm_dir, "members.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "coordinator": {"conversationId": "root-coord-1"},
+                    "worker-a": {"conversationId": "sub-swarm-2"},
+                },
+                fh,
+            )
+
+        env_patch = {**emp_env, "AGY_APP_DATA_DIR": app_dir}
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            for sub_cid in ("sub-db-1", "sub-swarm-2"):
+                self.assertEqual(
+                    hook_dispatcher.dispatch_hook(
+                        self._payload(
+                            "PreInvocation",
+                            conversationId=sub_cid,
+                            cwd=wt_dir,
+                            invocationNum=0,
+                            lastUserInput="work",
+                        )
+                    ),
+                    {},
+                )
+                self.assertEqual(
+                    hook_dispatcher.dispatch_hook(
+                        self._payload(
+                            "Stop",
+                            conversationId=sub_cid,
+                            cwd=wt_dir,
+                            terminationReason="NO_TOOL_CALL",
+                            continuationActive=False,
+                            fullyIdle=True,
+                        )
+                    ),
+                    {},
+                )
+
+            # Coordinator was NOT stolen by subagents; root-coord-1 binds and receives mail wake
+            coord_res = hook_dispatcher.dispatch_hook(
+                self._payload(
+                    "PreInvocation",
+                    conversationId="root-coord-1",
+                    cwd=wt_dir,
+                    invocationNum=0,
+                    lastUserInput="start",
+                )
+            )
+            self.assertIn("injectSteps", coord_res)
+            msg = coord_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("mail claim", msg)
+            self.assertNotIn("SECRET_SUBAGENT_SENTINEL_101", msg)
+
+            # Another foreign conversationId is now rejected by bound coordinatorConversationId
+            mailbox.send_message(
+                state_dir, to=emp_addr, text="SECRET_SUBAGENT_SENTINEL_202", task="fix2", caller_env={}
+            )
+            self.assertEqual(
+                hook_dispatcher.dispatch_hook(
+                    self._payload(
+                        "PreInvocation",
+                        conversationId="foreign-conv-3",
+                        cwd=wt_dir,
+                        invocationNum=0,
+                        lastUserInput="hi",
+                    )
+                ),
+                {},
+            )
+            self.assertEqual(
+                hook_dispatcher.dispatch_hook(
+                    self._payload(
+                        "Stop",
+                        conversationId="foreign-conv-3",
+                        cwd=wt_dir,
+                        terminationReason="NO_TOOL_CALL",
+                        continuationActive=False,
+                        fullyIdle=True,
+                    )
+                ),
+                {},
+            )
+
+    def test_full_turn_preinvocation_mail_wake_and_zero_body_leakage(self) -> None:
+        state_dir, wt_dir, emp_env, emp_addr = self._setup_employee_endpoint()
+        self._enter_active()
+
+        # Secretary -> Employee mail with secret sentinel in body and meta
+        sentinel_emp_1 = "SENTINEL_EMP_SECRET_BODY_991827"
+        sentinel_emp_2 = "SENTINEL_EMP_SECRET_BODY_445566"
+        mailbox.send_message(
+            state_dir,
+            to=emp_addr,
+            text=sentinel_emp_1,
+            task="impl",
+            meta={"senderNote": "SENTINEL_META_773"},
+        )
+
+        with mock.patch.dict(os.environ, emp_env, clear=False):
+            r0 = hook_dispatcher.dispatch_hook(
+                self._payload("PreInvocation", conversationId="emp-coord", cwd=wt_dir, invocationNum=0, lastUserInput="go")
+            )
+            self.assertIn("injectSteps", r0)
+            m0 = r0["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("mail claim", m0)
+            self.assertNotIn(sentinel_emp_1, m0)
+            self.assertNotIn("SENTINEL_META_773", m0)
+
+            # Subsequent invocation with no new mail returns {}
+            self.assertEqual(
+                hook_dispatcher.dispatch_hook(
+                    self._payload("PreInvocation", conversationId="emp-coord", cwd=wt_dir, invocationNum=2, lastUserInput="go")
+                ),
+                {},
+            )
+
+        # Second mail arrives mid-turn -> invocationNum > 0 wakes employee without leaking body
+        mailbox.send_message(state_dir, to=emp_addr, text=sentinel_emp_2, task="followup")
+        with mock.patch.dict(os.environ, emp_env, clear=False):
+            r3 = hook_dispatcher.dispatch_hook(
+                self._payload("PreInvocation", conversationId="emp-coord", cwd=wt_dir, invocationNum=3, lastUserInput="go")
+            )
+            self.assertIn("injectSteps", r3)
+            m3 = r3["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("mail claim", m3)
+            self.assertNotIn(sentinel_emp_2, m3)
+
+        # Employee -> Secretary replies with secret sentinels
+        sentinel_sec_1 = "SENTINEL_SEC_REPLY_882211"
+        sentinel_sec_2 = "SENTINEL_SEC_REPLY_993322"
+        mailbox.send_message(
+            state_dir,
+            to="secretary",
+            text=sentinel_sec_1,
+            task="report",
+            caller_env=emp_env,
+            caller_cwd=wt_dir,
+            conversation_id="emp-coord",
+        )
+
+        # Secretary invocationNum == 0 merges safe mail notice into role message
+        sec_r0 = self._invoke("进展如何", invocationNum=0)
+        sec_m0 = self._role(sec_r0)
+        self.assertIn("mail claim", sec_m0)
+        self.assertNotIn(sentinel_sec_1, sec_m0)
+
+        # No new mail -> invocationNum == 1 returns {}
+        self.assertEqual(self._invoke("进展如何", invocationNum=1), {})
+
+        # Another employee reply arrives mid-turn -> Secretary invocationNum > 0 injects safe notice
+        mailbox.send_message(
+            state_dir,
+            to="secretary",
+            text=sentinel_sec_2,
+            task="report2",
+            caller_env=emp_env,
+            caller_cwd=wt_dir,
+            conversation_id="emp-coord",
+        )
+        sec_r4 = self._invoke("进展如何", invocationNum=4)
+        self.assertIn("injectSteps", sec_r4)
+        sec_m4 = sec_r4["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("mail claim", sec_m4)
+        self.assertNotIn(sentinel_sec_2, sec_m4)
+
+        # Already seen -> next invocationNum == 5 returns {}
+        self.assertEqual(self._invoke("进展如何", invocationNum=5), {})
+
+    def test_employee_stop_hook_watch_guard_continuation_limit_and_mail_wake(self) -> None:
+        state_dir, wt_dir, emp_env, emp_addr = self._setup_employee_endpoint()
+
+        with mock.patch.dict(os.environ, emp_env, clear=False):
+            # 1) Missing watcher + fullyIdle=True -> continue once asking for mail watch
+            res_watch = hook_dispatcher.dispatch_hook(
+                self._payload(
+                    "Stop",
+                    conversationId="emp-stop-coord",
+                    cwd=wt_dir,
+                    terminationReason="NO_TOOL_CALL",
+                    continuationActive=False,
+                    fullyIdle=True,
+                )
+            )
+            self.assertEqual(res_watch["decision"], "continue")
+            self.assertIn("mail watch", res_watch["reason"])
+
+            # 2) continuationActive=True -> must return {} (no infinite loop)
+            self.assertEqual(
+                hook_dispatcher.dispatch_hook(
+                    self._payload(
+                        "Stop",
+                        conversationId="emp-stop-coord",
+                        cwd=wt_dir,
+                        terminationReason="NO_TOOL_CALL",
+                        continuationActive=True,
+                        fullyIdle=True,
+                    )
+                ),
+                {},
+            )
+
+            # 3) Non-NO_TOOL_CALL termination -> {}
+            self.assertEqual(
+                hook_dispatcher.dispatch_hook(
+                    self._payload(
+                        "Stop",
+                        conversationId="emp-stop-coord",
+                        cwd=wt_dir,
+                        terminationReason="MAX_STEPS",
+                        continuationActive=False,
+                        fullyIdle=True,
+                    )
+                ),
+                {},
+            )
+
+            # 4) Active watcher held -> returns {}
+            watcher_code = (
+                "import sys, time; sys.path.insert(0, %r); import mailbox; "
+                "mailbox.watch_mailbox(%r, timeout_seconds=5.0, poll_interval=0.2, caller_cwd=%r, conversation_id='emp-stop-coord')"
+            ) % (SCRIPTS_DIR, state_dir, wt_dir)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", watcher_code],
+                env={**os.environ, **emp_env},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                import time
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if mailbox.is_watcher_active(state_dir, emp_addr)["active"]:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(mailbox.is_watcher_active(state_dir, emp_addr)["active"])
+
+                self.assertEqual(
+                    hook_dispatcher.dispatch_hook(
+                        self._payload(
+                            "Stop",
+                            conversationId="emp-stop-coord",
+                            cwd=wt_dir,
+                            terminationReason="NO_TOOL_CALL",
+                            continuationActive=False,
+                            fullyIdle=True,
+                        )
+                    ),
+                    {},
+                )
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+            # 5) Fresh mail arrived right before Stop -> continue with mail claim (no body leakage)
+            sentinel = "STOP_MAIL_SECRET_778899"
+            mailbox.send_message(state_dir, to=emp_addr, text=sentinel, task="urgent", caller_env={})
+            res_mail = hook_dispatcher.dispatch_hook(
+                self._payload(
+                    "Stop",
+                    conversationId="emp-stop-coord",
+                    cwd=wt_dir,
+                    terminationReason="NO_TOOL_CALL",
+                    continuationActive=False,
+                    fullyIdle=False,
+                )
+            )
+            self.assertEqual(res_mail["decision"], "continue")
+            self.assertIn("mail claim", res_mail["reason"])
+            self.assertNotIn(sentinel, res_mail["reason"])
+
+            # 6) Retired endpoint -> Stop returns {} even when fullyIdle=True and no watcher
+            mailbox.retire_endpoint(state_dir, emp_addr, reason="done")
+            self.assertEqual(
+                hook_dispatcher.dispatch_hook(
+                    self._payload(
+                        "Stop",
+                        conversationId="emp-stop-coord",
+                        cwd=wt_dir,
+                        terminationReason="NO_TOOL_CALL",
+                        continuationActive=False,
+                        fullyIdle=True,
+                    )
+                ),
+                {},
+            )
+
+    def test_secretary_stop_hook_continues_only_on_new_mail(self) -> None:
+        state_dir, wt_dir, emp_env, _ = self._setup_employee_endpoint()
+        self._enter_active()
+
+        # No mail -> Stop returns {} even if fullyIdle=True (never forces mail watch on secretary)
+        self.assertEqual(
+            hook_dispatcher.dispatch_hook(
+                self._payload(
+                    "Stop",
+                    terminationReason="NO_TOOL_CALL",
+                    continuationActive=False,
+                    fullyIdle=True,
+                )
+            ),
+            {},
+        )
+
+        # Employee sends reply -> Secretary Stop continues once with safe claim reminder
+        sentinel = "SEC_STOP_SECRET_112233"
+        mailbox.send_message(
+            state_dir,
+            to="secretary",
+            text=sentinel,
+            task="done",
+            caller_env=emp_env,
+            caller_cwd=wt_dir,
+        )
+        res = hook_dispatcher.dispatch_hook(
+            self._payload(
+                "Stop",
+                terminationReason="NO_TOOL_CALL",
+                continuationActive=False,
+                fullyIdle=True,
+            )
+        )
+        self.assertEqual(res["decision"], "continue")
+        self.assertIn("mail claim", res["reason"])
+        self.assertNotIn(sentinel, res["reason"])
+
+        # continuationActive=True -> {}
+        self.assertEqual(
+            hook_dispatcher.dispatch_hook(
+                self._payload(
+                    "Stop",
+                    terminationReason="NO_TOOL_CALL",
+                    continuationActive=True,
+                    fullyIdle=True,
+                )
+            ),
+            {},
+        )
+        # No further new mail -> {}
+        self.assertEqual(
+            hook_dispatcher.dispatch_hook(
+                self._payload(
+                    "Stop",
+                    terminationReason="NO_TOOL_CALL",
+                    continuationActive=False,
+                    fullyIdle=True,
+                )
+            ),
+            {},
+        )
+
+    def test_secretary_pretooluse_worktree_and_rex_guardrails(self) -> None:
+        self._enter_active()
+
+        # Denied writes inside <workbench>/worktrees/
+        for tool in ("write_file", "edit_file"):
+            for path in ("worktrees", "worktrees/emp-1/src/app.py", "worktrees/emp-1/README.md"):
+                res = hook_dispatcher.dispatch_hook(
+                    self._payload("PreToolUse", toolCall={"name": tool, "args": {"Path": path}})
+                )
+                self.assertEqual(res["decision"], "deny", f"Expected deny for {tool} {path}")
+
+        # git worktree write subcommands denied; list allowed
+        for cmd in (
+            "git worktree add ../wt feat",
+            "git -C /tmp/repo worktree remove --force ../wt",
+            "git worktree prune",
+            "git worktree move a b",
+            "git worktree lock a",
+            "git worktree unlock a",
+            "git worktree repair",
+        ):
+            res = hook_dispatcher.dispatch_hook(
+                self._payload("PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": cmd}})
+            )
+            self.assertEqual(res["decision"], "deny", f"Expected deny for: {cmd}")
+
+        for cmd in ("git worktree list", "git worktree list --porcelain"):
+            res = hook_dispatcher.dispatch_hook(
+                self._payload("PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": cmd}})
+            )
+            self.assertEqual(res["decision"], "allow", f"Expected allow for: {cmd}")
+
+        # rex interactive write/launch commands -> ask; read-only & real secretaryctl.py -> allow
+        for cmd in (
+            'rex send blk_1 "hello"',
+            "rex send-key blk_1 Enter",
+            "rex run --cwd /tmp agy",
+            "rex --session dev send blk_1 hi",
+            "rex --timeout 5s send blk_1 hi",
+            "rex --server http://127.0.0.1:9000 send-key blk_1 Enter",
+            "rex -C cli1 --color never run --cwd /tmp agy",
+            "rex --client cli1 send blk_1 hi",
+        ):
+            res = hook_dispatcher.dispatch_hook(
+                self._payload("PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": cmd}})
+            )
+            self.assertEqual(res["decision"], "ask", f"Expected ask for: {cmd}")
+
+        for cmd in (
+            "rex ls",
+            "rex whoami",
+            "rex block ls",
+            "rex block call blk_1 ping",
+            "rex capture blk_1",
+            f"python3 {shlex.quote(CTL_PATH)} mail claim --workbench {shlex.quote(self.wb_dir)}",
+        ):
+            res = hook_dispatcher.dispatch_hook(
+                self._payload("PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": cmd}})
+            )
+            self.assertEqual(res["decision"], "allow", f"Expected allow for: {cmd}")
 
 
 if __name__ == "__main__":

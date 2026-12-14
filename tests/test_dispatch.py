@@ -13,7 +13,9 @@ _SCRIPTS = os.path.join(_ROOT, "scripts")
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import dispatch_briefs as db  # noqa: E402
 import employee_dispatch as ed  # noqa: E402
+import mailbox as mb  # noqa: E402
 import pr_comments as pc  # noqa: E402
 import workbench as wb  # noqa: E402
 
@@ -49,7 +51,7 @@ def _sample_pr(
                 "comments": [
                     {
                         "id": "PRRC_1",
-                        "body": "Please handle None here.",
+                        "body": "Please handle None here. SECRET_COMMENT_SENTINEL_999",
                         "author": {"login": "bob"},
                         "updatedAt": "2026-01-02T00:00:00Z",
                     }
@@ -60,15 +62,55 @@ def _sample_pr(
     }
 
 
-class TestRoutingAndSwarmOpener(unittest.TestCase):
-    def test_needs_human_branches(self) -> None:
+def _fake_bin_resolver(name: str) -> str:
+    return f"/usr/local/bin/{name}"
+
+
+class TestNoOrcaInEmployeeDispatch(unittest.TestCase):
+    def test_source_file_contains_zero_orca_imports_or_cli_calls(self) -> None:
+        src_path = os.path.join(_SCRIPTS, "employee_dispatch.py")
+        with open(src_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertNotIn("orca_runtime", content)
+        self.assertNotIn('"orca"', content)
+        self.assertNotIn("'orca'", content)
+
+
+class TestRoutingStateMachine(unittest.TestCase):
+    def test_needs_human_gates(self) -> None:
+        self.assertEqual(
+            ed.select_worktree_dispatch_target({"id": "w1", "path": "/tmp/w1"}, {}, link_mismatch=True),
+            ("needs_human", "link_mismatch"),
+        )
+        self.assertEqual(
+            ed.select_worktree_dispatch_target(None, {}),
+            ("needs_human", "missing_worktree"),
+        )
+        self.assertEqual(
+            ed.select_worktree_dispatch_target({"id": "w1", "path": "/tmp/w1.git", "isBare": True}, {}),
+            ("needs_human", "bare_worktree_not_allowed"),
+        )
         self.assertEqual(
             ed.select_worktree_dispatch_target({"id": "w1", "path": "/tmp/w1", "isArchived": True}, {}),
             ("needs_human", "worktree_archived"),
         )
         self.assertEqual(
-            ed.select_worktree_dispatch_target({"id": "w1", "path": "/tmp/w1"}, {}, link_mismatch=True),
-            ("needs_human", "link_mismatch"),
+            ed.select_worktree_dispatch_target({"id": "w1", "path": "/tmp/w1", "isMainWorktree": True}, {}),
+            ("needs_human", "main_worktree_not_allowed"),
+        )
+        self.assertEqual(
+            ed.select_worktree_dispatch_target(
+                {"id": "w1", "path": "/tmp/w1"},
+                {"agentStatus": "blocked", "blockedKind": "permission", "blockedMsg": "needs approval"},
+            ),
+            ("needs_human", "agent_blocked"),
+        )
+        self.assertEqual(
+            ed.select_worktree_dispatch_target(
+                {"id": "w1", "path": "/tmp/w1"},
+                {"agentStatus": "error", "blockedKind": "crash", "blockedMsg": "fatal"},
+            ),
+            ("needs_human", "agent_blocked"),
         )
         self.assertEqual(
             ed.select_worktree_dispatch_target(
@@ -77,103 +119,151 @@ class TestRoutingAndSwarmOpener(unittest.TestCase):
             ),
             ("needs_human", "unaddressable_live_agy"),
         )
-        self.assertEqual(
-            ed.select_worktree_dispatch_target({"id": "w1", "path": "/tmp/w1", "isMainWorktree": True}, {}),
-            ("needs_human", "main_worktree_not_allowed"),
-        )
 
-    def test_skip_busy_branches(self) -> None:
+    def test_skip_busy_and_queue_if_busy(self) -> None:
+        wt = {"id": "w1", "path": "/tmp/w1", "directoryIdentity": "1:100"}
+        ep = {
+            "address": "a" * 64,
+            "status": "registered",
+            "agent": "antigravity",
+            "worktreePath": "/tmp/w1",
+            "directoryIdentity": "1:100",
+        }
         self.assertEqual(
-            ed.select_worktree_dispatch_target({"id": "w1", "path": "/tmp/w1"}, {"agentStatus": "working"}),
+            ed.select_worktree_dispatch_target(wt, {"agentStatus": "working"}, mailbox_endpoint=ep),
             ("skip_busy", "agent_working"),
         )
         self.assertEqual(
-            ed.select_worktree_dispatch_target({"id": "w1", "path": "/tmp/w1"}, {"agentStatus": "unknown"}),
+            ed.select_worktree_dispatch_target(wt, {"agentStatus": "unknown"}, mailbox_endpoint=ep),
             ("skip_busy", "agent_unknown"),
         )
+        # queue_if_busy=True with valid registered agy endpoint -> mailbox_queue
+        self.assertEqual(
+            ed.select_worktree_dispatch_target(
+                wt,
+                {"agentStatus": "working"},
+                agent="antigravity",
+                mailbox_endpoint=ep,
+                queue_if_busy=True,
+            ),
+            ("mailbox_queue", "a" * 64),
+        )
+        # queue_if_busy=True without endpoint still skips busy
+        self.assertEqual(
+            ed.select_worktree_dispatch_target(
+                wt,
+                {"agentStatus": "working"},
+                agent="antigravity",
+                mailbox_endpoint=None,
+                queue_if_busy=True,
+            ),
+            ("skip_busy", "agent_working"),
+        )
 
-    def test_orchestration_send_picks_latest_non_working_swarm_term(self) -> None:
-        wt = {
-            "id": "w1",
-            "path": "/tmp/w1",
-            "agents": [
-                {"address": "term_old", "updatedAt": "2026-01-01T00:00:00Z"},
-                {"address": "term_new", "updatedAt": "2026-01-02T00:00:00Z"},
-                {"address": "term_busy", "updatedAt": "2026-01-03T00:00:00Z"},
-            ],
+    def test_mailbox_send_reuse_requires_directory_identity_match(self) -> None:
+        wt = {"id": "w1", "path": "/tmp/w1", "directoryIdentity": "1:100"}
+        ep_ok = {
+            "address": "b" * 64,
+            "status": "registered",
+            "agent": "antigravity",
+            "worktreePath": "/tmp/w1",
+            "directoryIdentity": "1:100",
         }
-        resolved = {
-            "agentStatus": "waiting",
-            "addressableTerminals": [
-                {"address": "term_old", "hasLivePty": True, "isSwarmPrompt": True, "state": "idle", "agentType": "antigravity"},
-                {"address": "term_new", "hasLivePty": True, "isSwarmPrompt": True, "state": "waiting", "agentType": "antigravity"},
-                {"address": "term_busy", "hasLivePty": True, "isSwarmPrompt": True, "state": "running", "agentType": "antigravity"},
-            ],
+        ep_replaced = {
+            "address": "c" * 64,
+            "status": "registered",
+            "agent": "antigravity",
+            "worktreePath": "/tmp/w1",
+            "directoryIdentity": "1:999",
         }
         self.assertEqual(
-            ed.select_worktree_dispatch_target(wt, resolved, agent="antigravity"),
-            ("orchestration_send", "term_new"),
+            ed.select_worktree_dispatch_target(wt, {"agentStatus": "waiting"}, agent="agy", mailbox_endpoint=ep_ok),
+            ("mailbox_send", "b" * 64),
         )
+        # codex never reuses agy mailbox
         self.assertEqual(
-            ed.select_worktree_dispatch_target(wt, resolved, agent="codex"),
-            ("agent_launch", "id:w1"),
+            ed.select_worktree_dispatch_target(wt, {"agentStatus": "waiting"}, agent="codex", mailbox_endpoint=ep_ok),
+            ("rex_launch", "id:w1"),
         )
-
-    def test_agent_launch_fallback(self) -> None:
-        wt = {"id": "w2", "path": "/tmp/w2"}
-        resolved = {"agentStatus": "none", "addressableTerminals": []}
+        # directoryIdentity mismatch falls back to rex_launch
         self.assertEqual(
-            ed.select_worktree_dispatch_target(wt, resolved, agent="antigravity"),
-            ("agent_launch", "id:w2"),
+            ed.select_worktree_dispatch_target(wt, {"agentStatus": "waiting"}, agent="antigravity", mailbox_endpoint=ep_replaced),
+            ("rex_launch", "id:w1"),
         )
 
-    def test_swarm_opener_only_for_antigravity(self) -> None:
-        agy_prompt = ed.format_employee_prompt("Do task X", agent="antigravity", route_mode="agent_launch")
-        self.assertIn("native_swarm/SKILL.md", agy_prompt)
-        self.assertIn("swarm", agy_prompt)
-        self.assertIn("Do task X", agy_prompt)
 
-        codex_prompt = ed.format_employee_prompt("Do task X", agent="codex", route_mode="agent_launch")
-        self.assertNotIn("native_swarm/SKILL.md", codex_prompt)
-        self.assertEqual(codex_prompt, "Do task X")
-
-        claude_prompt = ed.format_employee_prompt("Do task X", agent="claude", route_mode="agent_launch")
-        self.assertNotIn("native_swarm/SKILL.md", claude_prompt)
-        self.assertEqual(claude_prompt, "Do task X")
-
-
-class TestDispatchAndReport(unittest.TestCase):
+class TestRexMailboxDispatchEngine(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = self.tmp.name
+        self.root = os.path.join(self.tmp.name, "workbench")
         wb.init_workbench(self.root)
         self.ctx = wb.resolve_workbench(self.root)
-        self.orca_state = {
+
+        self.wt_main_dir = os.path.join(self.tmp.name, "repo_main")
+        self.wt_42_dir = os.path.join(self.tmp.name, "wt_42")
+        self.wt_new_dir = os.path.join(self.tmp.name, "wt_new")
+        for d in (self.wt_main_dir, self.wt_42_dir, self.wt_new_dir):
+            os.makedirs(d, exist_ok=True)
+
+        self.git_state = {
             "ok": True,
-            "repos": [{"id": "owner/repo", "nameWithOwner": "owner/repo", "defaultBranch": "main"}],
+            "repos": [
+                {
+                    "id": "repo_1",
+                    "name": "repo",
+                    "path": self.wt_main_dir,
+                    "defaultBranch": "main",
+                    "githubRepo": "owner/repo",
+                    "remotes": ["owner/repo"],
+                }
+            ],
             "worktrees": [
                 {
-                    "id": "wt-1",
+                    "id": "wt-main",
+                    "name": "repo_main",
+                    "path": self.wt_main_dir,
+                    "branchShort": "main",
+                    "repoId": "repo_1",
+                    "githubRepo": "owner/repo",
+                    "remotes": ["owner/repo"],
+                    "isMainWorktree": True,
+                    "isArchived": False,
+                    "directoryIdentity": ed._directory_identity_safe(self.wt_main_dir),
+                },
+                {
+                    "id": "wt-42",
                     "name": "feat-auth",
-                    "path": "/tmp/wt-1",
+                    "path": self.wt_42_dir,
                     "branchShort": "feat/auth",
-                    "repoId": "owner/repo",
+                    "repoId": "repo_1",
+                    "githubRepo": "owner/repo",
+                    "remotes": ["owner/repo"],
                     "isMainWorktree": False,
                     "isArchived": False,
-                    "linkedPR": {"number": 42, "repository": "owner/repo"},
-                    "agents": [],
+                    "linkedPR": {"number": 42, "repo": "owner/repo"},
+                    "directoryIdentity": ed._directory_identity_safe(self.wt_42_dir),
                 },
                 {
                     "id": "wt-unlinked",
-                    "name": "feat-local",
-                    "path": "/tmp/wt-local",
-                    "branchShort": "feat/local",
-                    "repoId": "owner/repo",
+                    "name": "feat-new",
+                    "path": self.wt_new_dir,
+                    "branchShort": "feat/new",
+                    "repoId": "repo_1",
+                    "githubRepo": "owner/repo",
+                    "remotes": ["owner/repo"],
                     "isMainWorktree": False,
                     "isArchived": False,
-                    "agents": [],
+                    "directoryIdentity": ed._directory_identity_safe(self.wt_new_dir),
                 },
             ],
+            "warnings": [],
+        }
+        self.rex_state = {
+            "ok": True,
+            "sessions": [],
+            "blocks": [],
+            "failedSessions": [],
+            "partialFailure": False,
             "warnings": [],
         }
         self.agy_state = {
@@ -186,431 +276,523 @@ class TestDispatchAndReport(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_dry_run_has_zero_side_effects(self) -> None:
-        runner = mock.Mock()
+    def test_dry_run_zero_side_effects(self) -> None:
+        launcher = mock.Mock()
+        waker = mock.Mock()
+        creator = mock.Mock()
+
         res = ed.dispatch_employee(
             self.ctx,
             task="custom",
             title="Fix auth",
             instruction="Fix login bug",
             agent="antigravity",
-            worktree="id:wt-1",
+            worktree="id:wt-42",
             dry_run=True,
-            runner=runner,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
+            rex_launcher=launcher,
+            rex_waker=waker,
+            worktree_creator=creator,
+            binary_resolver=_fake_bin_resolver,
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "dry_run")
         self.assertEqual(res["exitCode"], ed.EXIT_OK)
-        self.assertEqual(res["route"], {"mode": "agent_launch", "target": "id:wt-1"})
-        runner.assert_not_called()
+        self.assertEqual(res["route"], {"mode": "rex_launch", "target": "id:wt-42"})
+        self.assertEqual(res["grants"], {"edit": False, "commit": False, "push": False, "githubWrite": False})
+        self.assertEqual(res["target"]["worktreeId"], "wt-42")
+        self.assertIn("bootstrapPrompt", res["preview"])
+        launcher.assert_not_called()
+        waker.assert_not_called()
+        creator.assert_not_called()
         self.assertEqual(wb.list_employees(self.root), [])
+        self.assertFalse(os.path.exists(os.path.join(self.ctx.state_dir, "mailbox")))
 
-    def test_execute_default_writes_ledger_and_dispatches(self) -> None:
-        calls: list[list[str]] = []
+    def test_agy_first_launch_register_send_rex_run_no_body_in_argv(self) -> None:
+        captured: list[tuple[str, list[str], dict[str, object]]] = []
 
-        def fake_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            calls.append(cmd)
-            return 0, json.dumps({"ok": True, "launched": True}), ""
+        def fake_launcher(cwd: str, argv: list[str], **kwargs: object) -> dict[str, object]:
+            captured.append((cwd, argv, kwargs))
+            return {
+                "ok": True,
+                "blockId": "blk_101",
+                "windowId": "win_1",
+                "revision": 1,
+                "cwd": cwd,
+                "commandRedacted": ["rex", "run", "--", "<redacted>"],
+                "error": None,
+            }
 
+        sentinel = "TOP_SECRET_TASK_BODY_SENTINEL_777"
         res = ed.dispatch_employee(
             self.ctx,
             task="custom",
-            title="Fix auth",
-            instruction="Fix login bug",
-            agent="codex",
-            worktree="id:wt-1",
-            runner=fake_runner,
-            orca_collector=lambda: self.orca_state,
+            title="Inspect parser",
+            instruction=f"Please analyze {sentinel}",
+            agent="agy",  # alias normalized to antigravity
+            worktree="id:wt-42",
+            rex_session="sess_main",
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
+            rex_launcher=fake_launcher,
+            binary_resolver=_fake_bin_resolver,
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "dispatched")
         self.assertEqual(res["exitCode"], ed.EXIT_OK)
-        self.assertEqual(len(calls), 1)
-        self.assertIn("--agent", calls[0])
-        self.assertIn("codex", calls[0])
+        self.assertEqual(res["deliveryMode"], "rex_launch_mailbox")
+        self.assertEqual(res["rex"]["blockId"], "blk_101")
+        self.assertEqual(len(captured), 1)
 
+        launch_cwd, launch_argv, launch_kwargs = captured[0]
+        self.assertEqual(os.path.realpath(launch_cwd), os.path.realpath(self.wt_42_dir))
+        self.assertEqual(launch_kwargs.get("session"), "sess_main")
+        joined_argv = " ".join(launch_argv)
+        # Task body sentinel MUST NOT appear in launch argv
+        self.assertNotIn(sentinel, joined_argv)
+        self.assertIn("skills/secretary/references/employee.md", joined_argv)
+        self.assertNotIn("skills/employee/SKILL.md", joined_argv)
+        self.assertIn("mail claim", joined_argv)
+        self.assertIn("/usr/bin/env", launch_argv)
+        self.assertIn("-u", launch_argv)
+        self.assertIn("ANTIGRAVITY_CONVERSATION_ID", launch_argv)
+
+        # Returned JSON must not leak generation token plaintext
+        raw_json = json.dumps(res)
         emps = wb.list_employees(self.root)
         self.assertEqual(len(emps), 1)
         self.assertEqual(emps[0]["status"], "dispatched")
-        prompt_text = res["cmd"][res["cmd"].index("--prompt") + 1]
-        self.assertIn("secretaryctl.py employee report", prompt_text)
-        self.assertIn("--status done --summary", prompt_text)
-        self.assertNotIn("done|blocked", prompt_text)
+        self.assertEqual(emps[0]["rexBlockId"], "blk_101")
+        self.assertEqual(emps[0]["rexSession"], "sess_main")
+        self.assertEqual(emps[0]["rexWindowId"], "win_1")
+        self.assertTrue(emps[0]["mailAddress"])
+        self.assertTrue(emps[0]["mailGeneration"])
+        self.assertNotIn(emps[0]["mailGeneration"], raw_json)
 
-    def test_new_worktree_includes_name_and_repo_mapping(self) -> None:
-        res1 = ed.dispatch_employee(
+        # Verify endpoint updated with rexBlockId and message is claimable with sentinel + grants
+        eps = mb.list_endpoints(self.ctx.state_dir)
+        self.assertEqual(len(eps), 1)
+        self.assertEqual(eps[0]["rexBlockId"], "blk_101")
+        emp_env = {
+            mb.ENV_ROOT: os.path.realpath(self.ctx.state_dir),
+            mb.ENV_ID: eps[0]["address"],
+            mb.ENV_GENERATION: eps[0]["generation"],
+        }
+        claimed = mb.claim_messages(self.ctx.state_dir, caller_env=emp_env, caller_cwd=self.wt_42_dir)
+        self.assertEqual(claimed["count"], 1)
+        self.assertIn(sentinel, claimed["messages"][0]["text"])
+        self.assertEqual(
+            claimed["messages"][0]["grants"],
+            {"edit": False, "commit": False, "push": False, "githubWrite": False},
+        )
+
+    def test_agy_rex_launch_failure_retires_endpoint_and_returns_mail(self) -> None:
+        def failing_launcher(cwd: str, argv: list[str], **kwargs: object) -> dict[str, object]:
+            return {"ok": False, "blockId": None, "error": "rex daemon unavailable"}
+
+        res = ed.dispatch_employee(
             self.ctx,
             task="custom",
-            title="Fix Auth",
-            instruction="Fix login",
-            repo="id:repo-123",
-            branch="feat/auth-fix",
+            title="Fail launch",
+            instruction="Do something",
+            agent="antigravity",
+            worktree="id:wt-42",
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_launcher=failing_launcher,
+            binary_resolver=_fake_bin_resolver,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["exitCode"], ed.EXIT_ERROR)
+        self.assertEqual(res["reason"], "rex_launch_failed")
+        self.assertEqual(res["returnedMessageCount"], 1)
+
+        # Endpoint must be retired (zero active endpoints)
+        self.assertEqual(mb.list_endpoints(self.ctx.state_dir, include_retired=False), [])
+        all_eps = mb.list_endpoints(self.ctx.state_dir, include_retired=True)
+        self.assertEqual(len(all_eps), 1)
+        self.assertEqual(all_eps[0]["status"], "retired")
+        self.assertEqual(all_eps[0]["retireReason"], "rex_launch_failed")
+
+        # Ledger entry canceled
+        emps = wb.list_employees(self.root)
+        self.assertEqual(len(emps), 1)
+        self.assertEqual(emps[0]["status"], "canceled")
+
+    def test_agy_reuse_active_watcher_skips_rex_waker(self) -> None:
+        reg = mb.register_endpoint(
+            self.ctx.state_dir,
+            worktree_path=self.wt_42_dir,
+            agent="antigravity",
+            rex_block_id="blk_existing",
+            rex_session="sess_1",
+        )
+        addr = reg["endpoint"]["address"]
+        waker = mock.Mock()
+        launcher = mock.Mock()
+
+        with mock.patch.object(
+            mb,
+            "is_watcher_active",
+            return_value={"active": True, "actor": addr, "lockPath": "/tmp/x.lock", "metadata": {"pid": 123}},
+        ):
+            res = ed.dispatch_employee(
+                self.ctx,
+                task="custom",
+                title="Follow up",
+                instruction="Check edge case",
+                agent="antigravity",
+                worktree="id:wt-42",
+                wake_rex=True,  # even with wake_rex=True, active watcher must NOT touch Rex PTY
+                rex_collector=lambda: self.rex_state,
+                git_collector=lambda: self.git_state,
+                agy_collector=lambda: self.agy_state,
+                rex_launcher=launcher,
+                rex_waker=waker,
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["exitCode"], ed.EXIT_OK)
+        self.assertEqual(res["deliveryMode"], "mailbox_watcher")
+        self.assertEqual(res["route"], {"mode": "mailbox_send", "target": addr})
+        launcher.assert_not_called()
+        waker.assert_not_called()
+
+    def test_agy_reuse_inactive_watcher_defaults_to_queued_and_explicit_wake_sends_fixed_text(self) -> None:
+        reg = mb.register_endpoint(
+            self.ctx.state_dir,
+            worktree_path=self.wt_42_dir,
+            agent="antigravity",
+            rex_block_id="blk_existing",
+            rex_session="sess_1",
+        )
+        addr = reg["endpoint"]["address"]
+        waker = mock.Mock()
+
+        # Default (wake_rex=False, fallbackWakeOnIdle=False) -> mailbox_queued + warning, no PTY touch
+        res_default = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            title="Queued follow up",
+            instruction="DO_NOT_SEND_TO_PTY_SENTINEL",
+            agent="antigravity",
+            worktree="id:wt-42",
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_waker=waker,
+        )
+        self.assertTrue(res_default["ok"])
+        self.assertEqual(res_default["deliveryMode"], "mailbox_queued")
+        self.assertIn("no_active_mail_watcher", res_default["warnings"])
+        waker.assert_not_called()
+
+        # Explicit wake_rex=True -> sends ONLY FIXED_REX_WAKE_MESSAGE
+        waker_calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def ok_waker(block_id: str, fixed_message: str, **kwargs: object) -> dict[str, object]:
+            waker_calls.append((block_id, fixed_message, kwargs))
+            return {"ok": True, "status": "woken", "blockId": block_id, "sent": True, "enterSent": True}
+
+        res_wake = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            title="Wake follow up",
+            instruction="ANOTHER_SECRET_SENTINEL_888",
+            agent="antigravity",
+            worktree="id:wt-42",
+            wake_rex=True,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_waker=ok_waker,
+        )
+        self.assertTrue(res_wake["ok"])
+        self.assertEqual(res_wake["deliveryMode"], "mailbox_rex_wake")
+        self.assertEqual(len(waker_calls), 1)
+        self.assertEqual(waker_calls[0][0], "blk_existing")
+        self.assertEqual(waker_calls[0][1], db.FIXED_REX_WAKE_MESSAGE)
+        self.assertEqual(waker_calls[0][2].get("session"), "sess_1")
+        self.assertNotIn("ANOTHER_SECRET_SENTINEL_888", waker_calls[0][1])
+
+        # Stub waker without session kwarg must still work cleanly
+        stub_calls: list[tuple[str, str]] = []
+
+        def no_session_waker(block_id: str, fixed_message: str, *, expected_worktree_path: str | None = None) -> dict[str, object]:
+            stub_calls.append((block_id, fixed_message))
+            return {"ok": True, "status": "woken", "blockId": block_id, "sent": True, "enterSent": True}
+
+        res_stub_wake = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            title="Wake stub compat",
+            instruction="Fourth follow up",
+            agent="antigravity",
+            worktree="id:wt-42",
+            wake_rex=True,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_waker=no_session_waker,
+        )
+        self.assertTrue(res_stub_wake["ok"])
+        self.assertEqual(res_stub_wake["deliveryMode"], "mailbox_rex_wake")
+        self.assertEqual(len(stub_calls), 1)
+
+        # Rejected by 4-gate waker -> stays mailbox_queued with rejection warning
+        def rejected_waker(block_id: str, fixed_message: str, **kwargs: object) -> dict[str, object]:
+            return {
+                "ok": False,
+                "status": "rejected",
+                "gate": "program_status",
+                "reason": "program_status state 'working' not in ('idle',)",
+                "blockId": block_id,
+                "sent": False,
+                "enterSent": False,
+            }
+
+        res_rej = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            title="Rejected wake",
+            instruction="Third follow up",
+            agent="antigravity",
+            worktree="id:wt-42",
+            wake_rex=True,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_waker=rejected_waker,
+        )
+        self.assertTrue(res_rej["ok"])
+        self.assertEqual(res_rej["deliveryMode"], "mailbox_queued")
+        self.assertIn("no_active_mail_watcher", res_rej["warnings"])
+        self.assertTrue(any("rex_wake_rejected:program_status" in w for w in res_rej["warnings"]))
+
+    def test_queue_if_busy_in_working_state_queues_mailbox(self) -> None:
+        reg = mb.register_endpoint(
+            self.ctx.state_dir,
+            worktree_path=self.wt_42_dir,
+            agent="antigravity",
+            rex_block_id="blk_working",
+        )
+        addr = reg["endpoint"]["address"]
+        working_rex = {
+            "ok": True,
+            "sessions": [],
+            "blocks": [
+                {
+                    "blockId": "blk_working",
+                    "alive": True,
+                    "agentType": "antigravity",
+                    "agentCwd": self.wt_42_dir,
+                    "programState": "working",
+                }
+            ],
+            "failedSessions": [],
+            "partialFailure": False,
+            "warnings": [],
+        }
+
+        # Without queue_if_busy -> skip_busy (exit 4)
+        res_skip = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            instruction="Wait your turn",
+            agent="antigravity",
+            worktree="id:wt-42",
+            rex_collector=lambda: working_rex,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+        )
+        self.assertFalse(res_skip["ok"])
+        self.assertEqual(res_skip["status"], "skip_busy")
+        self.assertEqual(res_skip["exitCode"], ed.EXIT_SKIP_BUSY)
+
+        # With queue_if_busy=True -> mailbox_queue
+        res_q = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            instruction="Queue while busy",
+            agent="antigravity",
+            worktree="id:wt-42",
+            queue_if_busy=True,
+            rex_collector=lambda: working_rex,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+        )
+        self.assertTrue(res_q["ok"])
+        self.assertEqual(res_q["exitCode"], ed.EXIT_OK)
+        self.assertEqual(res_q["route"], {"mode": "mailbox_queue", "target": addr})
+
+    def test_blocked_agent_routes_to_needs_human_with_details(self) -> None:
+        blocked_rex = {
+            "ok": True,
+            "sessions": [],
+            "blocks": [
+                {
+                    "blockId": "blk_blocked",
+                    "alive": True,
+                    "agentType": "antigravity",
+                    "agentCwd": self.wt_42_dir,
+                    "programState": "blocked",
+                    "blockedKind": "permission",
+                    "blockedMsg": "Awaiting shell approval",
+                }
+            ],
+            "failedSessions": [],
+            "partialFailure": False,
+            "warnings": [],
+        }
+        res = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            instruction="Do task",
+            worktree="id:wt-42",
+            dry_run=True,
+            rex_collector=lambda: blocked_rex,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "needs_human")
+        self.assertEqual(res["exitCode"], ed.EXIT_NEEDS_HUMAN)
+        self.assertEqual(res["reason"], "agent_blocked")
+        self.assertEqual(res["blockedKind"], "permission")
+        self.assertEqual(res["blockedMsg"], "Awaiting shell approval")
+
+    def test_codex_and_claude_use_rex_launch_pull(self) -> None:
+        for agent_name in ("codex", "claude"):
+            with self.subTest(agent=agent_name):
+                captured: list[list[str]] = []
+
+                def fake_launcher(cwd: str, argv: list[str], **kwargs: object) -> dict[str, object]:
+                    captured.append(argv)
+                    return {
+                        "ok": True,
+                        "blockId": f"blk_{agent_name}",
+                        "windowId": "win_2",
+                        "commandRedacted": ["rex", "run", "--", agent_name, "<redacted-prompt>"],
+                        "error": None,
+                    }
+
+                res = ed.dispatch_employee(
+                    self.ctx,
+                    task="custom",
+                    title=f"Run {agent_name}",
+                    instruction="Fix login bug",
+                    agent=agent_name,
+                    worktree="id:wt-42",
+                    rex_collector=lambda: self.rex_state,
+                    git_collector=lambda: self.git_state,
+                    agy_collector=lambda: self.agy_state,
+                    rex_launcher=fake_launcher,
+                    binary_resolver=_fake_bin_resolver,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["exitCode"], ed.EXIT_OK)
+                self.assertEqual(res["deliveryMode"], "rex_launch_pull")
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0][0], f"/usr/local/bin/{agent_name}")
+                self.assertIn("employee report --workbench", captured[0][1])
+
+    def test_new_worktree_resolution_ambiguity_and_creation(self) -> None:
+        # 1. Dry-run resolves D1 path under workbench_root/worktrees without calling creator
+        creator_spy = mock.Mock()
+        res_dry = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            title="New Feature",
+            instruction="Implement feature",
+            repo="owner/repo",
+            branch="feat/new-thing",
             worktree_name="custom-wt",
             new_worktree=True,
             dry_run=True,
+            git_collector=lambda: self.git_state,
+            worktree_creator=creator_spy,
         )
-        self.assertTrue(res1["ok"])
-        self.assertEqual(res1["status"], "dry_run")
-        self.assertEqual(
-            res1["createCmd"],
-            [
-                "orca", "worktree", "create",
-                "--name", "custom-wt",
-                "--repo", "id:repo-123",
-                "--branch", "feat/auth-fix",
-                "--json",
-            ],
-        )
+        self.assertTrue(res_dry["ok"])
+        self.assertEqual(res_dry["status"], "dry_run")
+        expected_dest = os.path.join(os.path.realpath(self.root), "worktrees", "repo_main", "custom-wt")
+        self.assertEqual(os.path.realpath(res_dry["plannedWorktreePath"]), os.path.realpath(expected_dest))
+        creator_spy.assert_not_called()
 
-        res2 = ed.dispatch_employee(
+        # 2. Multi-clone ambiguity returns needs_human with candidates
+        ambig_git = {
+            "ok": True,
+            "repos": [
+                {"id": "repo_a", "name": "repo", "path": "/tmp/clone_a", "githubRepo": "owner/repo", "remotes": ["owner/repo"]},
+                {"id": "repo_b", "name": "repo", "path": "/tmp/clone_b", "githubRepo": "owner/repo", "remotes": ["owner/repo"]},
+            ],
+            "worktrees": [],
+            "warnings": [],
+        }
+        res_ambig = ed.dispatch_employee(
             self.ctx,
             task="custom",
-            title="Fix Auth",
-            instruction="Fix login",
+            instruction="Do work",
             repo="owner/repo",
-            branch="Feat/Auth_Fix 1",
+            branch="feat/x",
             new_worktree=True,
             dry_run=True,
+            git_collector=lambda: ambig_git,
         )
-        self.assertTrue(res2["ok"])
-        self.assertEqual(
-            res2["createCmd"],
-            [
-                "orca", "worktree", "create",
-                "--name", "feat-auth-fix-1",
-                "--project", "github:owner/repo",
-                "--branch", "Feat/Auth_Fix 1",
-                "--json",
-            ],
-        )
+        self.assertFalse(res_ambig["ok"])
+        self.assertEqual(res_ambig["status"], "needs_human")
+        self.assertEqual(res_ambig["exitCode"], ed.EXIT_NEEDS_HUMAN)
+        self.assertEqual(res_ambig["reason"], "ambiguous_repo")
+        self.assertEqual(res_ambig["candidates"], ["/tmp/clone_a", "/tmp/clone_b"])
 
-    def test_delivery_held_cancels_planned_employee(self) -> None:
-        wt_with_term = {
-            "id": "wt-busy",
-            "name": "busy-wt",
-            "path": "/tmp/wt-busy",
-            "branchShort": "feat/busy",
-            "repoId": "owner/repo",
-            "isMainWorktree": False,
-            "isArchived": False,
-            "agents": [
-                {
-                    "address": "term_1",
-                    "hasLivePty": True,
-                    "isSwarmPrompt": True,
-                    "state": "waiting",
-                    "agentType": "antigravity",
-                    "updatedAt": "2026-01-02T00:00:00Z",
-                }
-            ],
-        }
-        orca_state = {"ok": True, "worktrees": [wt_with_term], "warnings": []}
+        # 3. Real execution creates worktree then launches agy via mailbox
+        created_wt_dir = os.path.join(self.tmp.name, "created_wt")
 
-        def held_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            return 1, "", "error: recipient_delivery_held"
+        def fake_creator(*, repo_path: str, branch: str, dest_dir: object, base_branch: str | None = None) -> dict[str, object]:
+            os.makedirs(created_wt_dir, exist_ok=True)
+            return {
+                "ok": True,
+                "worktreePath": created_wt_dir,
+                "branch": branch,
+                "baseBranch": base_branch or "main",
+                "createdBranch": True,
+                "directoryIdentity": ed._directory_identity_safe(created_wt_dir),
+                "error": None,
+            }
 
-        with mock.patch.object(
-            ed,
-            "resolve_worktree_agent_state",
-            return_value={
-                "agentStatus": "waiting",
-                "addressableTerminals": [
-                    {
-                        "address": "term_1",
-                        "hasLivePty": True,
-                        "isSwarmPrompt": True,
-                        "state": "waiting",
-                        "agentType": "antigravity",
-                    }
-                ],
-            },
-        ):
-            res = ed.dispatch_employee(
-                self.ctx,
-                task="custom",
-                title="Held Task",
-                instruction="Do held work",
-                agent="antigravity",
-                worktree="id:wt-busy",
-                runner=held_runner,
-                orca_collector=lambda: orca_state,
-                agy_collector=lambda: self.agy_state,
-            )
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["status"], "skip_busy")
-        self.assertEqual(res["exitCode"], ed.EXIT_SKIP_BUSY)
-        self.assertEqual(res["reason"], "delivery_held")
-        self.assertEqual(res["employee"]["status"], "canceled")
-        self.assertIn("delivery_held", res["employee"]["lastProgress"])
-        self.assertEqual(wb.list_employees(self.root, include_closed=False), [])
-
-    def test_delivery_held_preserves_existing_waiting_review_employee(self) -> None:
-        existing = wb.upsert_employee(
-            self.root,
-            title="Existing Review Task",
-            agent="antigravity",
-            repo="owner/repo",
-            worktree_id="wt-busy",
-            worktree_path="/tmp/wt-busy",
-            branch="feat/busy",
-            orca_address="term_1",
-            status="waiting_review",
-            brief_summary="Keep original brief",
-        )
-        self.assertEqual(existing["id"], "E-001")
-
-        wt_with_term = {
-            "id": "wt-busy",
-            "name": "busy-wt",
-            "path": "/tmp/wt-busy",
-            "branchShort": "feat/busy",
-            "repoId": "owner/repo",
-            "isMainWorktree": False,
-            "isArchived": False,
-            "agents": [
-                {
-                    "address": "term_1",
-                    "hasLivePty": True,
-                    "isSwarmPrompt": True,
-                    "state": "waiting",
-                    "agentType": "antigravity",
-                    "updatedAt": "2026-01-02T00:00:00Z",
-                }
-            ],
-        }
-        orca_state = {"ok": True, "worktrees": [wt_with_term], "warnings": []}
-
-        def held_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            return 1, "", "error: recipient_delivery_held"
-
-        with mock.patch.object(
-            ed,
-            "resolve_worktree_agent_state",
-            return_value={
-                "agentStatus": "waiting",
-                "addressableTerminals": [
-                    {
-                        "address": "term_1",
-                        "hasLivePty": True,
-                        "isSwarmPrompt": True,
-                        "state": "waiting",
-                        "agentType": "antigravity",
-                    }
-                ],
-            },
-        ):
-            res = ed.dispatch_employee(
-                self.ctx,
-                task="custom",
-                title="New Held Task",
-                instruction="New held brief",
-                agent="antigravity",
-                worktree="id:wt-busy",
-                runner=held_runner,
-                orca_collector=lambda: orca_state,
-                agy_collector=lambda: self.agy_state,
-            )
-
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["status"], "skip_busy")
-        self.assertEqual(res["exitCode"], ed.EXIT_SKIP_BUSY)
-        self.assertEqual(res["reason"], "delivery_held")
-        self.assertEqual(res["employee"]["id"], "E-002")
-        self.assertEqual(res["employee"]["status"], "canceled")
-
-        by_id = {e["id"]: e for e in wb.list_employees(self.root)}
-        self.assertEqual(set(by_id.keys()), {"E-001", "E-002"})
-        self.assertEqual(by_id["E-001"]["status"], "waiting_review")
-        self.assertEqual(by_id["E-001"]["title"], "Existing Review Task")
-        self.assertEqual(by_id["E-001"]["briefSummary"], "Keep original brief")
-        self.assertEqual(by_id["E-002"]["status"], "canceled")
-
-    def test_default_collector_does_not_pass_incompatible_runner_and_supports_cwd(self) -> None:
-        rc, out, _ = ed.default_runner([sys.executable, "-c", "import os; print(os.getcwd())"], cwd=self.root)
-        self.assertEqual(rc, 0)
-        self.assertEqual(os.path.realpath(out.strip()), os.path.realpath(self.root))
-
-        with (
-            mock.patch.object(ed, "collect_orca_state", return_value=self.orca_state) as m_orca,
-            mock.patch.object(ed, "collect_agy_state", return_value=self.agy_state) as m_agy,
-            mock.patch.object(ed, "collect_github_prs") as m_gh,
-        ):
-            res = ed.dispatch_employee(
-                self.ctx,
-                task="custom",
-                title="Default collector check",
-                instruction="Ensure collect_orca_state uses its own runner",
-                worktree="id:wt-1",
-                dry_run=True,
-            )
-            self.assertTrue(res["ok"])
-            m_orca.assert_called_once_with()
-            m_agy.assert_called_once_with()
-            m_gh.assert_not_called()
-
-    def test_execute_timeout_marks_needs_human_without_retry(self) -> None:
-        calls: list[list[str]] = []
-
-        def timeout_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            calls.append(cmd)
-            return -1, "", "timeout after 30s"
-
-        res = ed.dispatch_employee(
+        res_exec = ed.dispatch_employee(
             self.ctx,
-            task="custom",
-            title="Fix auth",
-            instruction="Fix login bug",
-            agent="antigravity",
-            worktree="id:wt-1",
-            runner=timeout_runner,
-            orca_collector=lambda: self.orca_state,
-            agy_collector=lambda: self.agy_state,
+            task="create-pr",
+            repo="repo_1",
+            branch="feat/brand-new",
+            new_worktree=True,
+            git_collector=lambda: self.git_state,
+            worktree_creator=fake_creator,
+            rex_launcher=lambda cwd, argv, **kw: {"ok": True, "blockId": "blk_new", "windowId": "w1", "error": None},
+            binary_resolver=_fake_bin_resolver,
         )
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["status"], "needs_human")
-        self.assertEqual(res["exitCode"], ed.EXIT_NEEDS_HUMAN)
-        self.assertEqual(len(calls), 1)
+        self.assertTrue(res_exec["ok"])
+        self.assertEqual(res_exec["deliveryMode"], "rex_launch_mailbox")
+        self.assertEqual(res_exec["grants"], {"edit": True, "commit": True, "push": True, "githubWrite": True})
 
-        emps = wb.list_employees(self.root)
-        self.assertEqual(len(emps), 1)
-        self.assertEqual(emps[0]["status"], "needs_human")
-
-    def _dispatch_via_orchestration_send(self, runner) -> dict[str, object]:
-        wt_with_term = {
-            "id": "wt-orch",
-            "name": "orch-wt",
-            "path": "/tmp/wt-orch",
-            "branchShort": "feat/orch",
-            "repoId": "owner/repo",
-            "isMainWorktree": False,
-            "isArchived": False,
-            "agents": [
-                {
-                    "address": "term_1",
-                    "hasLivePty": True,
-                    "isSwarmPrompt": True,
-                    "state": "waiting",
-                    "agentType": "antigravity",
-                    "updatedAt": "2026-01-02T00:00:00Z",
-                }
-            ],
-        }
-        orca_state = {"ok": True, "worktrees": [wt_with_term], "warnings": []}
-        with mock.patch.object(
-            ed,
-            "resolve_worktree_agent_state",
-            return_value={
-                "agentStatus": "waiting",
-                "addressableTerminals": [
-                    {
-                        "address": "term_1",
-                        "hasLivePty": True,
-                        "isSwarmPrompt": True,
-                        "state": "waiting",
-                        "agentType": "antigravity",
-                    }
-                ],
-            },
-        ):
-            return ed.dispatch_employee(
-                self.ctx,
-                task="custom",
-                title="Orch Task",
-                instruction="Continue swarm task",
-                agent="antigravity",
-                worktree="id:wt-orch",
-                runner=runner,
-                orca_collector=lambda: orca_state,
-                agy_collector=lambda: self.agy_state,
-            )
-
-    def test_orchestration_send_no_sender_terminal_falls_back_to_terminal_send_success(self) -> None:
-        calls: list[tuple[list[str], str | None]] = []
-
-        def fallback_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            calls.append((cmd, input_text))
-            if len(calls) == 1:
-                return 3, "", "error: no_active_sender_terminal"
-            return 0, json.dumps({"ok": True, "sent": True}), ""
-
-        res = self._dispatch_via_orchestration_send(fallback_runner)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["status"], "dispatched")
-        self.assertEqual(res["exitCode"], ed.EXIT_OK)
-        self.assertEqual(
-            res["route"],
-            {"mode": "terminal_send", "target": "term_1", "fallbackFrom": "orchestration_send"},
-        )
-        self.assertEqual(len(calls), 2)
-        fb_cmd, fb_input = calls[1]
-        self.assertIsNone(fb_input)
-        self.assertEqual(fb_cmd[:4], ["orca", "terminal", "send", "--terminal"])
-        self.assertEqual(fb_cmd[4], "term_1")
-        self.assertEqual(fb_cmd[5], "--text")
-        self.assertIn("--enter", fb_cmd)
-        self.assertEqual(fb_cmd[fb_cmd.index("--wait-submit") + 1], "10")
-        self.assertEqual(fb_cmd[-1], "--json")
-        self.assertTrue(any("no_active_sender_terminal" in w for w in res["warnings"]))
-
-        emps = wb.list_employees(self.root)
-        self.assertEqual(len(emps), 1)
-        self.assertEqual(emps[0]["status"], "dispatched")
-        self.assertEqual(emps[0]["lastProgress"], "dispatched via terminal_send (term_1)")
-
-    def test_orchestration_send_no_sender_terminal_fallback_failure_marks_needs_human(self) -> None:
-        calls: list[list[str]] = []
-
-        def failing_fallback_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            calls.append(cmd)
-            if len(calls) == 1:
-                return 3, "", "error: no_active_sender_terminal"
-            return 1, "", "terminal_send_failed: pty closed"
-
-        res = self._dispatch_via_orchestration_send(failing_fallback_runner)
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["status"], "needs_human")
-        self.assertEqual(res["exitCode"], ed.EXIT_NEEDS_HUMAN)
-        self.assertEqual(res["reason"], "dispatch_failed")
-        self.assertIn("terminal_send_failed: pty closed", res["error"])
-        self.assertEqual(len(calls), 2)
-
-    def test_orchestration_send_delivery_held_does_not_fallback_and_calls_runner_once(self) -> None:
-        calls: list[list[str]] = []
-
-        def held_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            calls.append(cmd)
-            return 1, "", "error: recipient_delivery_held"
-
-        res = self._dispatch_via_orchestration_send(held_runner)
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["status"], "skip_busy")
-        self.assertEqual(res["exitCode"], ed.EXIT_SKIP_BUSY)
-        self.assertEqual(res["reason"], "delivery_held")
-        self.assertEqual(len(calls), 1)
-
-    def test_orchestration_send_other_error_does_not_fallback_and_marks_needs_human(self) -> None:
-        calls: list[list[str]] = []
-
-        def other_err_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            calls.append(cmd)
-            return 1, "", "error: terminal_not_found"
-
-        res = self._dispatch_via_orchestration_send(other_err_runner)
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["status"], "needs_human")
-        self.assertEqual(res["exitCode"], ed.EXIT_NEEDS_HUMAN)
-        self.assertEqual(res["reason"], "dispatch_failed")
-        self.assertIn("terminal_not_found", res["error"])
-        self.assertEqual(len(calls), 1)
-
-    def test_report_employee_status_callbacks_do_not_render_views(self) -> None:
+    def test_report_employee_status_supports_rex_and_mail_fields(self) -> None:
         emp = wb.upsert_employee(self.root, title="Task A", agent="antigravity", status="dispatched")
-        blocked = ed.report_employee_status(self.ctx, emp["id"], "blocked", summary="waiting on API key")
+        blocked = ed.report_employee_status(
+            self.ctx,
+            emp["id"],
+            "blocked",
+            summary="waiting on API key",
+            rex_block_id="blk_9",
+            mail_address="d" * 64,
+        )
         self.assertEqual(blocked["status"], "needs_human")
         self.assertIn("[blocked]", blocked["lastProgress"])
+        self.assertEqual(blocked["rexBlockId"], "blk_9")
+        self.assertEqual(blocked["mailAddress"], "d" * 64)
 
         done = ed.report_employee_status(self.root, emp["id"], "done", summary="all tests pass")
         self.assertEqual(done["status"], "done")
@@ -621,6 +803,139 @@ class TestDispatchAndReport(unittest.TestCase):
 
         with self.assertRaises(KeyError):
             ed.report_employee_status(self.ctx, "E-999", "done", summary="nope")
+
+    def test_bare_worktree_rejected_with_needs_human(self) -> None:
+        bare_dir = os.path.join(self.tmp.name, "bare_repo.git")
+        os.makedirs(bare_dir, exist_ok=True)
+        bare_git_state = {
+            "ok": True,
+            "repos": [],
+            "worktrees": [
+                {
+                    "id": "wt-bare",
+                    "name": "bare_repo.git",
+                    "path": bare_dir,
+                    "branchShort": None,
+                    "isMainWorktree": False,
+                    "isBare": True,
+                    "isArchived": False,
+                    "directoryIdentity": ed._directory_identity_safe(bare_dir),
+                }
+            ],
+            "warnings": [],
+        }
+        launcher = mock.Mock()
+        res = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            instruction="Inspect bare dir",
+            worktree="id:wt-bare",
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: bare_git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_launcher=launcher,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "needs_human")
+        self.assertEqual(res["exitCode"], ed.EXIT_NEEDS_HUMAN)
+        self.assertEqual(res["reason"], "bare_worktree_not_allowed")
+        launcher.assert_not_called()
+
+    def test_redispatch_syncs_endpoint_employee_id_and_never_wakes_unbound_block(self) -> None:
+        # 1. First dispatch creates E-001 and binds blk_1 / sess_a
+        res1 = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            title="Order 1",
+            instruction="First order",
+            agent="antigravity",
+            worktree="id:wt-42",
+            rex_session="sess_a",
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_launcher=lambda cwd, argv, **kw: {"ok": True, "blockId": "blk_1", "windowId": "w1", "error": None},
+            binary_resolver=_fake_bin_resolver,
+        )
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["employee"]["id"], "E-001")
+        ed.report_employee_status(self.ctx, "E-001", "done", summary="order 1 finished")
+
+        # 2. Second dispatch on same worktree reuses mailbox (mailbox_send) -> creates E-002 and syncs endpoint.employeeId
+        waker_calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def spy_waker(block_id: str, fixed_message: str, **kwargs: object) -> dict[str, object]:
+            waker_calls.append((block_id, fixed_message, kwargs))
+            return {"ok": True, "status": "woken", "blockId": block_id, "sent": True, "enterSent": True}
+
+        res2 = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            title="Order 2",
+            instruction="Second order",
+            agent="antigravity",
+            worktree="id:wt-42",
+            wake_rex=True,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_waker=spy_waker,
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["route"]["mode"], "mailbox_send")
+        self.assertEqual(res2["employee"]["id"], "E-002")
+        eps = mb.list_endpoints(self.ctx.state_dir, include_retired=False)
+        self.assertEqual(len(eps), 1)
+        self.assertEqual(eps[0]["employeeId"], "E-002")
+        self.assertEqual(eps[0]["rexBlockId"], "blk_1")
+        self.assertEqual(eps[0]["rexSession"], "sess_a")
+        self.assertEqual(len(waker_calls), 1)
+        self.assertEqual(waker_calls[0][0], "blk_1")
+        self.assertEqual(waker_calls[0][2].get("session"), "sess_a")
+
+        # 3. Endpoint without bound rexBlockId must NOT blindly wake an unrelated agy block in the same directory
+        mb.register_endpoint(
+            self.ctx.state_dir,
+            worktree_path=self.wt_new_dir,
+            agent="antigravity",
+            employee_id="E-090",
+            rex_block_id=None,
+            rex_session="sess_unbound",
+        )
+        unrelated_rex = {
+            "ok": True,
+            "sessions": [],
+            "blocks": [
+                {
+                    "blockId": "blk_unrelated_agy",
+                    "alive": True,
+                    "agentType": "antigravity",
+                    "agentCwd": self.wt_new_dir,
+                    "programState": "idle",
+                }
+            ],
+            "failedSessions": [],
+            "partialFailure": False,
+            "warnings": [],
+        }
+        unbound_waker = mock.Mock()
+        res_unbound = ed.dispatch_employee(
+            self.ctx,
+            task="custom",
+            title="Unbound wake test",
+            instruction="Should queue without waking unrelated block",
+            agent="antigravity",
+            worktree="id:wt-unlinked",
+            wake_rex=True,
+            rex_collector=lambda: unrelated_rex,
+            git_collector=lambda: self.git_state,
+            agy_collector=lambda: self.agy_state,
+            rex_waker=unbound_waker,
+        )
+        self.assertTrue(res_unbound["ok"])
+        self.assertEqual(res_unbound["deliveryMode"], "mailbox_queued")
+        self.assertIn("no_active_mail_watcher", res_unbound["warnings"])
+        unbound_waker.assert_not_called()
 
 
 class TestScenarioDispatchEngine(unittest.TestCase):
@@ -641,42 +956,71 @@ class TestScenarioDispatchEngine(unittest.TestCase):
             cwd=self.light_dir,
         )
 
-        self.orca_state = {
+        self.wt_main = os.path.join(self.tmp.name, "wt_main")
+        self.wt_42 = os.path.join(self.tmp.name, "wt_42")
+        self.wt_unlinked = os.path.join(self.tmp.name, "wt_unlinked")
+        for d in (self.wt_main, self.wt_42, self.wt_unlinked):
+            os.makedirs(d, exist_ok=True)
+
+        self.git_state = {
             "ok": True,
-            "repos": [{"id": "owner/repo", "nameWithOwner": "owner/repo", "defaultBranch": "main"}],
+            "repos": [
+                {
+                    "id": "repo_1",
+                    "name": "repo",
+                    "path": self.wt_main,
+                    "defaultBranch": "main",
+                    "githubRepo": "owner/repo",
+                    "remotes": ["owner/repo"],
+                }
+            ],
             "worktrees": [
                 {
                     "id": "wt-main",
                     "name": "main-wt",
-                    "path": "/tmp/wt-main",
+                    "path": self.wt_main,
                     "branchShort": "main",
-                    "repoId": "owner/repo",
+                    "repoId": "repo_1",
+                    "githubRepo": "owner/repo",
+                    "remotes": ["owner/repo"],
                     "isMainWorktree": True,
                     "isArchived": False,
-                    "agents": [],
+                    "directoryIdentity": ed._directory_identity_safe(self.wt_main),
                 },
                 {
                     "id": "wt-42",
                     "name": "feat-auth",
-                    "path": "/tmp/wt-42",
+                    "path": self.wt_42,
                     "branchShort": "feat/auth",
-                    "repoId": "owner/repo",
+                    "repoId": "repo_1",
+                    "githubRepo": "owner/repo",
+                    "remotes": ["owner/repo"],
                     "isMainWorktree": False,
                     "isArchived": False,
-                    "linkedPR": {"number": 42, "repository": "owner/repo"},
-                    "agents": [],
+                    "linkedPR": {"number": 42, "repo": "owner/repo"},
+                    "directoryIdentity": ed._directory_identity_safe(self.wt_42),
                 },
                 {
                     "id": "wt-unlinked",
                     "name": "feat-new",
-                    "path": "/tmp/wt-new",
+                    "path": self.wt_unlinked,
                     "branchShort": "feat/new",
-                    "repoId": "owner/repo",
+                    "repoId": "repo_1",
+                    "githubRepo": "owner/repo",
+                    "remotes": ["owner/repo"],
                     "isMainWorktree": False,
                     "isArchived": False,
-                    "agents": [],
+                    "directoryIdentity": ed._directory_identity_safe(self.wt_unlinked),
                 },
             ],
+            "warnings": [],
+        }
+        self.rex_state = {
+            "ok": True,
+            "sessions": [],
+            "blocks": [],
+            "failedSessions": [],
+            "partialFailure": False,
             "warnings": [],
         }
         self.agy_state = {
@@ -700,9 +1044,6 @@ class TestScenarioDispatchEngine(unittest.TestCase):
         def fake_gh(*, scope: str = "involves", repo: str | None = None, fetch_required_checks: bool = True) -> dict[str, object]:
             return {"ok": True, "prs": [pr], "viewerLogin": "alice", "warnings": []}
 
-        def ok_runner(cmd: list[str], input_text: str | None = None, timeout: int = 30) -> tuple[int, str, str]:
-            return 0, json.dumps({"ok": True}), ""
-
         for task in ("check-comments", "review-pr", "fix-ci", "fix-conflict", "custom"):
             calls: list[bool] = []
 
@@ -716,9 +1057,10 @@ class TestScenarioDispatchEngine(unittest.TestCase):
                 pr_spec="owner/repo#42",
                 instruction="Extra note" if task == "custom" else "",
                 dry_run=True,
-                orca_collector=lambda: self.orca_state,
+                rex_collector=lambda: self.rex_state,
+                git_collector=lambda: self.git_state,
                 agy_collector=lambda: self.agy_state,
-                gh_collector=_gh_spy,
+                github_collector=_gh_spy,
             )
             self.assertTrue(res["ok"], msg=f"task={task} failed: {res}")
             self.assertEqual(res["exitCode"], ed.EXIT_OK)
@@ -742,10 +1084,12 @@ class TestScenarioDispatchEngine(unittest.TestCase):
             self.wb_ctx,
             task="create-pr",
             worktree="id:wt-unlinked",
-            runner=ok_runner,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
-            gh_collector=gh_spy_create,
+            github_collector=gh_spy_create,
+            rex_launcher=lambda cwd, argv, **kw: {"ok": True, "blockId": "blk_cp", "windowId": "w1", "error": None},
+            binary_resolver=_fake_bin_resolver,
         )
         self.assertTrue(res_create["ok"])
         self.assertEqual(res_create["exitCode"], ed.EXIT_OK)
@@ -757,19 +1101,20 @@ class TestScenarioDispatchEngine(unittest.TestCase):
             pr_spec="owner/repo#42",
         )
         self.assertFalse(res_create_pr_bad["ok"])
-        self.assertEqual(res_create_pr_bad["exitCode"], ed.EXIT_BAD_ARGS)
+        self.assertEqual(res_create_pr_bad["exitCode"], ed.EXIT_USAGE)
 
     def test_link_mismatch_ambiguous_pr_and_no_linked_pr(self) -> None:
-        # 1. linkMismatch: PR branch matches wt-unlinked, but wt-unlinked has no linkedPR
-        pr_mismatch = _sample_pr(number=99, branch="feat/new")
+        # 1. linkMismatch: PR branch matches wt-42, but wt-42 has conflicting linkedPR #42
+        pr_mismatch = _sample_pr(number=99, branch="feat/auth")
         res_mismatch = ed.dispatch_employee(
             self.wb_ctx,
             task="review-pr",
             pr_spec="owner/repo#99",
             dry_run=True,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
-            gh_collector=lambda **_: {"ok": True, "prs": [pr_mismatch], "viewerLogin": "alice", "warnings": []},
+            github_collector=lambda **_: {"ok": True, "prs": [pr_mismatch], "viewerLogin": "alice", "warnings": []},
         )
         self.assertFalse(res_mismatch["ok"])
         self.assertEqual(res_mismatch["exitCode"], ed.EXIT_NEEDS_HUMAN)
@@ -783,12 +1128,13 @@ class TestScenarioDispatchEngine(unittest.TestCase):
             task="review-pr",
             pr_spec="#42",
             dry_run=True,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
-            gh_collector=lambda **_: {"ok": True, "prs": [pr_a, pr_b], "viewerLogin": "alice", "warnings": []},
+            github_collector=lambda **_: {"ok": True, "prs": [pr_a, pr_b], "viewerLogin": "alice", "warnings": []},
         )
         self.assertFalse(res_ambig["ok"])
-        self.assertEqual(res_ambig["exitCode"], ed.EXIT_BAD_ARGS)
+        self.assertEqual(res_ambig["exitCode"], ed.EXIT_USAGE)
         self.assertEqual(res_ambig["reason"], "ambiguous_pr")
 
         # 3. no_linked_pr: --worktree id:wt-unlinked with --task review-pr and no matching PR
@@ -797,69 +1143,74 @@ class TestScenarioDispatchEngine(unittest.TestCase):
             task="review-pr",
             worktree="id:wt-unlinked",
             dry_run=True,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
-            gh_collector=lambda **_: {"ok": True, "prs": [], "viewerLogin": "alice", "warnings": []},
+            github_collector=lambda **_: {"ok": True, "prs": [], "viewerLogin": "alice", "warnings": []},
         )
         self.assertFalse(res_no_pr["ok"])
         self.assertEqual(res_no_pr["exitCode"], ed.EXIT_NEEDS_HUMAN)
         self.assertEqual(res_no_pr["reason"], "no_linked_pr")
 
     def test_create_pr_gates(self) -> None:
-        # Main worktree rejected
         res_main = ed.dispatch_employee(
             self.wb_ctx,
             task="create-pr",
             worktree="id:wt-main",
             dry_run=True,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
         )
         self.assertFalse(res_main["ok"])
         self.assertEqual(res_main["exitCode"], ed.EXIT_NEEDS_HUMAN)
         self.assertEqual(res_main["reason"], "main_worktree_not_allowed")
 
-        # Worktree with existing linkedPR rejected
         res_linked = ed.dispatch_employee(
             self.wb_ctx,
             task="create-pr",
             worktree="id:wt-42",
             dry_run=True,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
         )
         self.assertFalse(res_linked["ok"])
         self.assertEqual(res_linked["exitCode"], ed.EXIT_NEEDS_HUMAN)
         self.assertEqual(res_linked["reason"], "worktree_already_has_pr")
 
-    def test_check_comments_syncs_state_dir_only_when_not_dry_run(self) -> None:
+    def test_check_comments_syncs_state_dir_only_when_not_dry_run_and_no_comment_in_agy_argv(self) -> None:
         pr = _sample_pr()
-        # Dry run must not write pr_comments.json
         res_dry = ed.dispatch_employee(
             self.wb_ctx,
             task="check-comments",
             pr_spec="owner/repo#42",
             dry_run=True,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
-            gh_collector=lambda **_: {"ok": True, "prs": [pr], "viewerLogin": "alice", "warnings": []},
+            github_collector=lambda **_: {"ok": True, "prs": [pr], "viewerLogin": "alice", "warnings": []},
         )
         self.assertTrue(res_dry["ok"])
         self.assertFalse(os.path.exists(os.path.join(self.wb_ctx.state_dir, pc.PR_COMMENTS_FILE)))
 
-        # Real execution syncs pr_comments.json so mark-comment key exists
+        captured_argv: list[list[str]] = []
         res_exec = ed.dispatch_employee(
             self.wb_ctx,
             task="check-comments",
             pr_spec="owner/repo#42",
-            agent="codex",
-            runner=lambda cmd, **_: (0, json.dumps({"ok": True}), ""),
-            orca_collector=lambda: self.orca_state,
+            agent="antigravity",
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
-            gh_collector=lambda **_: {"ok": True, "prs": [pr], "viewerLogin": "alice", "warnings": []},
+            github_collector=lambda **_: {"ok": True, "prs": [pr], "viewerLogin": "alice", "warnings": []},
+            rex_launcher=lambda cwd, argv, **kw: (captured_argv.append(argv) or {"ok": True, "blockId": "blk_cc", "error": None}),
+            binary_resolver=_fake_bin_resolver,
         )
         self.assertTrue(res_exec["ok"])
         self.assertEqual(res_exec["exitCode"], ed.EXIT_OK)
+        self.assertEqual(len(captured_argv), 1)
+        self.assertNotIn("SECRET_COMMENT_SENTINEL_999", " ".join(captured_argv[0]))
         items = pc.list_pr_comments(self.wb_ctx.state_dir)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["key"], "owner/repo#42:thread:PRRT_1")
@@ -871,23 +1222,25 @@ class TestScenarioDispatchEngine(unittest.TestCase):
             task="check-comments",
             pr_spec="owner/repo#42",
             agent="codex",
-            runner=lambda cmd, **_: (0, json.dumps({"ok": True}), ""),
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
-            gh_collector=lambda **_: {"ok": True, "prs": [pr], "viewerLogin": "alice", "warnings": []},
+            github_collector=lambda **_: {"ok": True, "prs": [pr], "viewerLogin": "alice", "warnings": []},
+            rex_launcher=lambda cwd, argv, **kw: {"ok": True, "blockId": "blk_l", "error": None},
+            binary_resolver=_fake_bin_resolver,
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["exitCode"], ed.EXIT_OK)
         self.assertIsNone(res["employee"])
         self.assertFalse(os.path.exists(os.path.join(self.light_dir, wb.SECRETARY_DIR)))
         self.assertFalse(os.path.exists(os.path.join(self.light_state_dir, wb.LEDGER_FILE)))
-        # check-comments still synced to light_state_dir
         self.assertTrue(os.path.exists(os.path.join(self.light_state_dir, pc.PR_COMMENTS_FILE)))
 
         md = ed.format_dispatch_markdown(res)
         self.assertIn("## Dispatch:", md)
         self.assertIn("`dispatched`", md)
         self.assertIn("`check-comments`", md)
+        self.assertIn("`rex_launch_pull`", md)
 
     def test_instruction_file_and_stdin(self) -> None:
         inst_path = os.path.join(self.tmp.name, "inst.txt")
@@ -900,7 +1253,8 @@ class TestScenarioDispatchEngine(unittest.TestCase):
             worktree="id:wt-42",
             instruction_file=inst_path,
             dry_run=True,
-            orca_collector=lambda: self.orca_state,
+            rex_collector=lambda: self.rex_state,
+            git_collector=lambda: self.git_state,
             agy_collector=lambda: self.agy_state,
         )
         self.assertTrue(res_file["ok"])
@@ -913,14 +1267,15 @@ class TestScenarioDispatchEngine(unittest.TestCase):
                 worktree="id:wt-42",
                 instruction_file="-",
                 dry_run=True,
-                orca_collector=lambda: self.orca_state,
+                rex_collector=lambda: self.rex_state,
+                git_collector=lambda: self.git_state,
                 agy_collector=lambda: self.agy_state,
             )
         self.assertTrue(res_stdin["ok"])
         self.assertIn("From stdin instruction", res_stdin["brief"])
 
     def test_new_worktree_rejects_pr_required_tasks_and_pr_worktree_conflict(self) -> None:
-        runner = mock.Mock()
+        creator = mock.Mock()
         for task in sorted(ed._PR_REQUIRED_TASKS):
             with self.subTest(task=task):
                 res = ed.dispatch_employee(
@@ -929,26 +1284,26 @@ class TestScenarioDispatchEngine(unittest.TestCase):
                     new_worktree=True,
                     repo="owner/repo",
                     branch="feat/orphan",
-                    runner=runner,
+                    worktree_creator=creator,
                 )
                 self.assertFalse(res["ok"])
-                self.assertEqual(res["exitCode"], ed.EXIT_BAD_ARGS)
+                self.assertEqual(res["exitCode"], ed.EXIT_USAGE)
                 self.assertEqual(res["reason"], "new_worktree_forbids_pr_task")
-        runner.assert_not_called()
+        creator.assert_not_called()
 
-        orca_spy = mock.Mock()
+        rex_spy = mock.Mock()
         res_both = ed.dispatch_employee(
             self.wb_ctx,
             task="review-pr",
             pr_spec="owner/repo#42",
             worktree="id:wt-unlinked",
             dry_run=True,
-            orca_collector=orca_spy,
+            rex_collector=rex_spy,
         )
         self.assertFalse(res_both["ok"])
-        self.assertEqual(res_both["exitCode"], ed.EXIT_BAD_ARGS)
+        self.assertEqual(res_both["exitCode"], ed.EXIT_USAGE)
         self.assertEqual(res_both["reason"], "conflicting_target")
-        orca_spy.assert_not_called()
+        rex_spy.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Unit tests for orca_runtime and github_pr collectors."""
+"""Unit tests for rex_runtime AGY state, github_pr, and pr_comments collectors."""
 
 from __future__ import annotations
 
@@ -15,51 +15,11 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import github_pr  # noqa: E402
-import orca_runtime  # noqa: E402
 import pr_comments  # noqa: E402
+import rex_runtime  # noqa: E402
 
 
-class TestOrcaRuntime(unittest.TestCase):
-    def test_collect_orca_state_merges_and_degrades(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            wt_dir = os.path.join(tmp, "wt1")
-            os.makedirs(wt_dir)
-
-            def fake_runner(cmd: list[str], cwd: str | None = None, timeout: int = 15) -> tuple[int, str, str]:
-                if cmd[:3] == ["orca", "repo", "list"]:
-                    return 0, json.dumps({"result": {"repos": [{"id": "r1", "displayName": "secretary"}]}}), ""
-                if cmd[:3] == ["orca", "worktree", "list"]:
-                    return 0, json.dumps({
-                        "result": {
-                            "worktrees": [
-                                {"id": "wt1", "path": wt_dir, "branch": "refs/heads/feat/x", "isArchived": False},
-                                {"id": "wt_arch", "path": wt_dir, "branch": "refs/heads/old", "isArchived": True},
-                            ]
-                        }
-                    }), ""
-                if cmd[:3] == ["orca", "worktree", "ps"]:
-                    return -1, "", "orca ps failed"
-                if cmd[:2] == ["git", "rev-parse"]:
-                    return 0, "feat/x\n", ""
-                if cmd[:2] == ["git", "status"]:
-                    return 0, " M a.py\n", ""
-                if cmd[:2] == ["git", "remote"]:
-                    return 0, "origin\tgit@github.com:org/repo.git (fetch)\n", ""
-                if cmd[:2] == ["git", "rev-list"]:
-                    return 0, "1\t2\n", ""
-                return -1, "", f"unexpected: {cmd}"
-
-            res = orca_runtime.collect_orca_state(runner=fake_runner)
-            self.assertFalse(res["orcaPsOk"])
-            self.assertTrue(any("orca ps failed" in w for w in res["warnings"]))
-            self.assertEqual(len(res["worktrees"]), 2)
-            wt1 = next(w for w in res["worktrees"] if w["id"] == "wt1")
-            self.assertEqual(wt1["headBranch"], "feat/x")
-            self.assertEqual(wt1["dirtyCount"], 1)
-            self.assertEqual(wt1["remotes"], ["org/repo"])
-            self.assertEqual(wt1["aheadBehind"], {"behind": 1, "ahead": 2})
-            self.assertFalse(wt1["orcaPsOk"])
-
+class TestRexAgyCollectors(unittest.TestCase):
     def test_collect_agy_state_three_signals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wt_dir = os.path.realpath(os.path.join(tmp, "wt"))
@@ -98,39 +58,40 @@ class TestOrcaRuntime(unittest.TestCase):
             def fake_lsof(cmd: list[str], **_: object) -> tuple[int, str, str]:
                 return 0, f"p4321\nn{wt_dir}\n", ""
 
-            agy = orca_runtime.collect_agy_state(brain_dir=brain_dir, db_path=db_path, runner=fake_lsof)
+            agy = rex_runtime.collect_agy_state(brain_dir=brain_dir, db_path=db_path, runner=fake_lsof)
             self.assertEqual(agy["warnings"], [])
             self.assertEqual(agy["liveProcessesByCwd"][wt_dir], [4321])
             self.assertEqual(agy["swarmsByRootId"]["root-1"]["working"], 1)
             self.assertEqual(agy["swarmsByRootId"]["root-1"]["waiting"], 1)
 
-            wt = {
-                "path": wt_dir,
-                "agents": [
+            wt = {"path": wt_dir}
+            rex_state = {
+                "ok": True,
+                "partialFailure": False,
+                "blocks": [
                     {
-                        "address": "term_1",
-                        "hasLivePty": True,
+                        "blockId": "block:1",
+                        "sessionId": "sess-1",
+                        "alive": True,
                         "agentType": "antigravity",
-                        "state": "idle",
-                        "mainAgent": {"state": "idle"},
-                        "prompt": "Run swarm task",
-                        "updatedAt": "2026-12-11T06:05:00Z",
+                        "agentCwd": wt_dir,
+                        "programState": "idle",
+                        "foreground": {"pid": 4321, "name": "agy", "cwd": wt_dir},
                     }
                 ],
-                "liveTerminalCount": 1,
-                "orcaPsOk": True,
             }
-            resolved = orca_runtime.resolve_worktree_agent_state(wt, agy)
+            resolved = rex_runtime.resolve_worktree_agent_state(wt, agy, rex_state)
             self.assertEqual(resolved["agentStatus"], "working")
             self.assertTrue(resolved["isSwarm"])
             self.assertEqual(resolved["swarmWorkingCount"], 1)
             self.assertEqual(resolved["swarmWaitingCount"], 1)
             self.assertEqual(resolved["liveAgyPids"], [4321])
+            self.assertFalse(resolved["unaddressableLiveAgy"])
             self.assertEqual(len(resolved["addressableTerminals"]), 1)
-            self.assertTrue(resolved["addressableTerminals"][0]["isSwarmPrompt"])
-            self.assertEqual(resolved["addressableTerminals"][0]["updatedAt"], "2026-12-11T06:05:00Z")
+            self.assertEqual(resolved["addressableTerminals"][0]["blockId"], "block:1")
+            self.assertEqual(resolved["addressableTerminals"][0]["programState"], "idle")
 
-    def test_resolve_unaddressable_live_agy_and_unknown_ps(self) -> None:
+    def test_resolve_unaddressable_live_agy_and_unknown_rex(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wt_dir = os.path.realpath(tmp)
             agy = {
@@ -138,37 +99,22 @@ class TestOrcaRuntime(unittest.TestCase):
                 "conversations": [],
                 "swarmsByRootId": {},
             }
-            wt_unaddr = {
-                "path": wt_dir,
-                "agents": [{"address": "agent_1", "hasLivePty": False, "state": "idle"}],
-                "liveTerminalCount": 0,
-                "orcaPsOk": True,
-            }
-            res1 = orca_runtime.resolve_worktree_agent_state(wt_unaddr, agy)
+            wt = {"path": wt_dir}
+            res1 = rex_runtime.resolve_worktree_agent_state(
+                wt,
+                agy,
+                {"ok": True, "partialFailure": False, "blocks": []},
+            )
             self.assertEqual(res1["agentStatus"], "waiting")
             self.assertEqual(res1["addressableTerminals"], [])
             self.assertTrue(res1["unaddressableLiveAgy"])
 
-            wt_unknown = {
-                "path": wt_dir,
-                "agents": [],
-                "liveTerminalCount": 0,
-                "orcaPsOk": False,
-            }
-            res2 = orca_runtime.resolve_worktree_agent_state(wt_unknown, {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}})
+            res2 = rex_runtime.resolve_worktree_agent_state(
+                wt,
+                {"liveProcessesByCwd": {}, "conversations": [], "swarmsByRootId": {}},
+                {"ok": False, "partialFailure": False, "blocks": []},
+            )
             self.assertEqual(res2["agentStatus"], "unknown")
-
-    def test_read_terminal_screen_tail_truncates(self) -> None:
-        tail = [f"line-{i}" for i in range(60)]
-
-        def fake_runner(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
-            return 0, json.dumps({"ok": True, "result": {"terminal": {"tail": tail}}}), ""
-
-        res = orca_runtime.read_terminal_screen_tail("term_abc", lines=10, runner=fake_runner)
-        self.assertTrue(res["ok"])
-        self.assertEqual(len(res["lines"]), 10)
-        self.assertEqual(res["lines"][0], "line-50")
-        self.assertEqual(res["lines"][-1], "line-59")
 
 
 class TestGithubPr(unittest.TestCase):

@@ -293,8 +293,10 @@ class TestWorkbenchLedgerAndTidy(unittest.TestCase):
         cfg = workbench.update_workbench_config(
             self.root, {"capabilities": {"linear": False}, "archiveAfterDays": 7}
         )
+        self.assertEqual(cfg["schemaVersion"], 2)
         self.assertFalse(cfg["capabilities"]["linear"])
-        self.assertTrue(cfg["capabilities"]["orca"])
+        self.assertTrue(cfg["capabilities"]["rex"])
+        self.assertNotIn("orca", cfg["capabilities"])
         self.assertEqual(cfg["archiveAfterDays"], 7)
 
         inbox_file = os.path.join(self.root, "inbox", "note.md")
@@ -541,6 +543,280 @@ class TestWorkbenchContextAndConfig(unittest.TestCase):
     def test_default_workbench_config_simplified_cooldowns(self) -> None:
         cfg = workbench.default_workbench_config()
         self.assertEqual(cfg["cooldowns"], {"urgentReminderMinutes": 60})
+
+    def test_default_workbench_config_v2_schema(self) -> None:
+        cfg = workbench.default_workbench_config()
+        self.assertEqual(
+            cfg,
+            {
+                "schemaVersion": 2,
+                "capabilities": {
+                    "rex": True,
+                    "github": True,
+                    "linear": True,
+                    "prComments": True,
+                    "mailbox": True,
+                },
+                "rex": {
+                    "defaultSession": None,
+                    "fallbackWakeOnIdle": False,
+                    "agyArgs": [],
+                },
+                "git": {
+                    "repoRoots": [],
+                    "repos": [],
+                    "worktreeBaseDir": None,
+                },
+                "cooldowns": {"urgentReminderMinutes": 60},
+                "archiveAfterDays": 14,
+                "linear": {"team": None, "project": None, "limit": 20},
+            },
+        )
+
+    def test_load_workbench_config_v1_compat_preserves_orca_false_and_custom_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workbench.init_workbench(tmp)
+            cfg_path = os.path.join(tmp, ".secretary", workbench.WORKBENCH_CONFIG)
+            v1_cfg = {
+                "schemaVersion": 1,
+                "capabilities": {
+                    "orca": False,
+                    "github": True,
+                    "linear": False,
+                    "prComments": True,
+                },
+                "cooldowns": {"urgentReminderMinutes": 30},
+                "archiveAfterDays": 10,
+                "customSection": {"keepMe": [1, 2, 3]},
+            }
+            state_store.atomic_write_json(cfg_path, v1_cfg)
+
+            loaded = workbench.load_workbench_config(tmp)
+            self.assertFalse(loaded["capabilities"]["rex"])
+            self.assertTrue(loaded["capabilities"]["github"])
+            self.assertFalse(loaded["capabilities"]["linear"])
+            self.assertTrue(loaded["capabilities"]["prComments"])
+            self.assertTrue(loaded["capabilities"]["mailbox"])
+            self.assertEqual(
+                loaded["rex"],
+                {"defaultSession": None, "fallbackWakeOnIdle": False, "agyArgs": []},
+            )
+            self.assertEqual(
+                loaded["git"],
+                {"repoRoots": [], "repos": [], "worktreeBaseDir": None},
+            )
+            self.assertEqual(loaded["cooldowns"], {"urgentReminderMinutes": 30})
+            self.assertEqual(loaded["archiveAfterDays"], 10)
+            self.assertEqual(loaded["customSection"], {"keepMe": [1, 2, 3]})
+
+    def test_update_workbench_config_v2_fields_canonical_paths_and_orca_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wb_dir = os.path.join(tmp, "wb")
+            workbench.init_workbench(wb_dir)
+            cfg_path = os.path.join(wb_dir, ".secretary", workbench.WORKBENCH_CONFIG)
+
+            # Start from a v1 config containing legacy capabilities.orca
+            state_store.atomic_write_json(
+                cfg_path,
+                {
+                    "schemaVersion": 1,
+                    "capabilities": {"orca": False, "github": True},
+                    "customTag": "preserved",
+                },
+            )
+
+            real_root_dir = os.path.join(tmp, "repos_root")
+            real_repo_dir = os.path.join(tmp, "repo_a")
+            real_wt_base = os.path.join(tmp, "wt_base")
+            os.makedirs(real_root_dir)
+            os.makedirs(real_repo_dir)
+            os.makedirs(real_wt_base)
+            link_root_dir = os.path.join(tmp, "repos_root_link")
+            os.symlink(real_root_dir, link_root_dir)
+
+            # 1. Deprecated orca alias maps to rex, emits warning, upgrades to v2, cleans up orca
+            updated = workbench.update_workbench_config(
+                wb_dir,
+                capabilities={"orca": True, "mailbox": False},
+                rex_session="secretary-main",
+                rex_fallback_wake=True,
+                agy_args=["--model", "flash"],
+                add_repo_root=[real_root_dir, link_root_dir],
+                add_repo=[real_repo_dir, real_repo_dir],
+                worktree_base_dir=real_wt_base,
+            )
+            self.assertEqual(updated["schemaVersion"], 2)
+            self.assertTrue(updated["capabilities"]["rex"])
+            self.assertFalse(updated["capabilities"]["mailbox"])
+            self.assertNotIn("orca", updated["capabilities"])
+            self.assertTrue(
+                any("orca" in w.lower() and "rex" in w.lower() for w in updated["warnings"])
+            )
+            self.assertEqual(updated["rex"]["defaultSession"], "secretary-main")
+            self.assertTrue(updated["rex"]["fallbackWakeOnIdle"])
+            self.assertEqual(updated["rex"]["agyArgs"], ["--model", "flash"])
+            self.assertEqual(updated["git"]["repoRoots"], [os.path.realpath(real_root_dir)])
+            self.assertEqual(updated["git"]["repos"], [os.path.realpath(real_repo_dir)])
+            self.assertEqual(updated["git"]["worktreeBaseDir"], os.path.realpath(real_wt_base))
+            self.assertEqual(updated["customTag"], "preserved")
+
+            # Disk file has schemaVersion=2, no capabilities.orca, and no warnings field
+            on_disk, _ = state_store.load_json_safe(cfg_path, dict)
+            self.assertEqual(on_disk["schemaVersion"], 2)
+            self.assertNotIn("orca", on_disk["capabilities"])
+            self.assertNotIn("warnings", on_disk)
+
+            # 2. Clear rex_session & worktree_base_dir with empty string; remove paths via symlink
+            cleared = workbench.update_workbench_config(
+                wb_dir,
+                rex_session="",
+                worktree_base_dir="",
+                remove_repo_root=link_root_dir,
+                remove_repo=real_repo_dir,
+            )
+            self.assertIsNone(cleared["rex"]["defaultSession"])
+            self.assertIsNone(cleared["git"]["worktreeBaseDir"])
+            self.assertEqual(cleared["git"]["repoRoots"], [])
+            self.assertEqual(cleared["git"]["repos"], [])
+            self.assertEqual(cleared["warnings"], [])
+
+
+class TestEmployeeRexMailboxAndMarkdown(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+        workbench.init_workbench(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_employee_rex_mailbox_fields_and_matching_priority(self) -> None:
+        e1 = workbench.upsert_employee(
+            self.root,
+            title="Rex worker",
+            agent="antigravity",
+            repo="org/app",
+            worktree_path="/tmp/wt-alpha",
+            worktree_id="wt-alpha",
+            rex_block_id="blk_100",
+            rex_session="dev",
+            rex_window_id="win_1",
+            mail_address="addr-0123456789abcdef",
+            mail_generation="gen-1",
+            conversation_id="conv-abc",
+            status="working",
+            now_iso="2026-12-01T00:00:00Z",
+        )
+        self.assertEqual(e1["id"], "E-001")
+        self.assertIsNone(e1["orcaAddress"])
+        self.assertEqual(e1["rexBlockId"], "blk_100")
+        self.assertEqual(e1["rexSession"], "dev")
+        self.assertEqual(e1["rexWindowId"], "win_1")
+        self.assertEqual(e1["mailAddress"], "addr-0123456789abcdef")
+        self.assertEqual(e1["mailGeneration"], "gen-1")
+        self.assertEqual(e1["conversationId"], "conv-abc")
+
+        e2 = workbench.upsert_employee(
+            self.root,
+            title="Second worker",
+            agent="codex",
+            worktree_path="/tmp/wt-beta",
+            rex_block_id="blk_200",
+            mail_address="addr-9999999999999999",
+            status="working",
+            now_iso="2026-12-01T00:01:00Z",
+        )
+        self.assertEqual(e2["id"], "E-002")
+
+        # mail_address takes precedence over rex_block_id
+        matched_by_mail = workbench.upsert_employee(
+            self.root,
+            mail_address="addr-0123456789abcdef",
+            rex_block_id="blk_200",
+            last_progress="Matched by mail",
+            now_iso="2026-12-01T00:02:00Z",
+        )
+        self.assertEqual(matched_by_mail["id"], "E-001")
+        self.assertEqual(matched_by_mail["lastProgress"], "Matched by mail")
+
+        # rex_block_id matches E-001 now (since rexBlockId updated to blk_200? Wait: check distinct)
+        e3 = workbench.upsert_employee(
+            self.root,
+            title="Third worker",
+            agent="claude",
+            rex_block_id="blk_300",
+            worktree_path="/tmp/wt-gamma",
+            status="working",
+            now_iso="2026-12-01T00:03:00Z",
+        )
+        self.assertEqual(e3["id"], "E-003")
+
+        matched_by_rex = workbench.upsert_employee(
+            self.root,
+            rex_block_id="blk_300",
+            worktree_path="/tmp/wt-beta",
+            last_progress="Matched by rexBlockId",
+            now_iso="2026-12-01T00:04:00Z",
+        )
+        self.assertEqual(matched_by_rex["id"], "E-003")
+
+        # worktree_path matches active employee when mail/rex not given
+        matched_by_wt_path = workbench.upsert_employee(
+            self.root,
+            worktree_path="/tmp/wt-beta",
+            last_progress="Matched by worktreePath",
+            now_iso="2026-12-01T00:05:00Z",
+        )
+        self.assertEqual(matched_by_wt_path["id"], "E-002")
+
+        # Terminal record is skipped for mail_address matching, allocating a new ID
+        workbench.upsert_employee(
+            self.root, emp_id="E-003", status="done", now_iso="2026-12-01T00:06:00Z"
+        )
+        e4 = workbench.upsert_employee(
+            self.root,
+            title="New on blk_300",
+            rex_block_id="blk_300",
+            status="planned",
+            now_iso="2026-12-01T00:07:00Z",
+        )
+        self.assertEqual(e4["id"], "E-004")
+
+    def test_render_employees_and_dashboard_markdown_rex_orca_and_mail(self) -> None:
+        employees = [
+            {
+                "id": "E-001",
+                "title": "Rex Task",
+                "agent": "antigravity",
+                "branch": "feat/rex",
+                "rexBlockId": "blk_42",
+                "orcaAddress": "term_legacy",
+                "mailAddress": "abcdef0123456789xyz",
+                "status": "working",
+                "lastProgress": "Coding",
+            },
+            {
+                "id": "E-002",
+                "title": "Legacy Orca Task",
+                "agent": "codex",
+                "orcaAddress": "term_99",
+                "status": "waiting_review",
+                "lastProgress": "PR open",
+            },
+        ]
+
+        emp_md = workbench.render_employees_markdown(employees)
+        self.assertIn("`blk_42`", emp_md)
+        self.assertNotIn("`term_legacy`", emp_md)
+        self.assertIn("mail:`abcdef012345`", emp_md)
+        self.assertNotIn("abcdef0123456789xyz", emp_md)
+        self.assertIn("`term_99`", emp_md)
+
+        dash_md = workbench.render_dashboard_markdown(employees=employees)
+        self.assertIn("`blk_42`", dash_md)
+        self.assertNotIn("`term_legacy`", dash_md)
+        self.assertIn("mail:`abcdef012345`", dash_md)
+        self.assertIn("`term_99`", dash_md)
 
 
 if __name__ == "__main__":
