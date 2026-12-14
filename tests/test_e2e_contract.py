@@ -48,7 +48,7 @@ class TestSecretaryE2EContract(unittest.TestCase):
         self.env = {
             **os.environ,
             "PLUGIN_ROOT": REPO_ROOT,
-            "SECRETARY_STATE_DIR": self.state_dir,
+            "AGY_SECRETARY_STATE_DIR": self.state_dir,
             "PATH": f"{self.stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
         }
 
@@ -191,6 +191,8 @@ else:
         self.assertIn("injectSteps", pre_enter)
         enter_msg = pre_enter["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("ACTIVE", enter_msg)
+        self.assertIn("本轮你是秘书", enter_msg)
+        self.assertIn("不持久化", enter_msg)
         self.assertIn("brief --format markdown", enter_msg)
 
         cmds = re.findall(r"`(python3 [^`]+)`", enter_msg)
@@ -263,7 +265,8 @@ else:
             invocationNum=0,
             lastUserInput="/secretary exit",
         )
-        self.assertIn("injectSteps", pre_exit)
+        self.assertIn("失效", pre_exit["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertEqual(self._run_hook("PreInvocation", invocationNum=0, lastUserInput="/compact"), {})
         after_exit = self._run_hook(
             "PreToolUse",
             cwd=self.git_repo,
@@ -280,6 +283,8 @@ else:
         for view in ("DASHBOARD.md", "TASKS.md", "EMPLOYEES.md"):
             self.assertFalse(os.path.exists(os.path.join(self.wb_dir, view)), f"{view} should not exist before tidy")
 
+        # Initializing a workbench alone does not activate the plugin.
+        self.assertEqual(self._run_hook("PreInvocation", invocationNum=0, lastUserInput="记录项目进展"), {})
         # Enter ACTIVE on the initialized workbench
         pre_enter = self._run_hook(
             "PreInvocation",
@@ -287,7 +292,11 @@ else:
             invocationNum=0,
             lastUserInput="/secretary",
         )
-        self.assertIn("injectSteps", pre_enter)
+        enter_body = pre_enter["injectSteps"][0]["systemMessage"]["systemMessage"]
+        root_arg = f"--workbench {shlex.quote(os.path.realpath(self.wb_dir))}"
+        self.assertIn(f"brief --format markdown {root_arg}", enter_body)
+        self.assertEqual(self._run_hook("PreInvocation", conversationId="employee", invocationNum=0,
+                                        lastUserInput="/swarm plan"), {})
 
         # 2. item add urgent due reminder -> still no rendered views
         rc_add, add_data = self._run_ctl(
@@ -311,7 +320,7 @@ else:
         for view in ("DASHBOARD.md", "TASKS.md", "EMPLOYEES.md"):
             self.assertFalse(os.path.exists(os.path.join(self.wb_dir, view)), f"{view} should not exist before tidy")
 
-        # 3. /compact triggers <secretary_reanchor> including urgent item summary
+        # 3. /compact triggers <agy-secretary_reanchor> including urgent item summary
         reanchor = self._run_hook(
             "PreInvocation",
             cwd=self.wb_dir,
@@ -321,7 +330,9 @@ else:
         )
         self.assertIn("injectSteps", reanchor)
         reanchor_body = reanchor["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("<secretary_reanchor>", reanchor_body)
+        self.assertIn("<agy-secretary_reanchor>", reanchor_body)
+        self.assertIn("本轮你是秘书", reanchor_body)
+        self.assertIn("择要更新", reanchor_body)
         self.assertIn(os.path.realpath(self.wb_dir), reanchor_body)
         self.assertIn("Urgent E2E check", reanchor_body)
 
@@ -335,6 +346,7 @@ else:
         )
         self.assertIn("injectSteps", first_l1)
         l1_body = first_l1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("本轮你是秘书", l1_body)
         self.assertIn("【秘书 L1 轻量提醒】", l1_body)
         self.assertIn("Urgent E2E check", l1_body)
 
@@ -345,7 +357,12 @@ else:
             initialNumSteps=8,
             lastUserInput="继续说说",
         )
-        self.assertEqual(second_l1, {})
+        self.assertEqual(len(second_l1["injectSteps"]), 1)
+        second_body = second_l1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("本轮你是秘书", second_body)
+        self.assertIn(root_arg, second_body)
+        for unexpected in ("L1", "Urgent E2E check", "brief", "agy-secretary_reanchor"):
+            self.assertNotIn(unexpected, second_body)
 
         # 5. Explicit tidy generates DASHBOARD.md, TASKS.md, EMPLOYEES.md
         rc_tidy, tidy_data = self._run_ctl(["tidy", "--workbench", self.wb_dir])
@@ -363,7 +380,7 @@ else:
         self.assertEqual(rc_brief, 0, brief_data)
         self.assertTrue(brief_data["ok"])
 
-        # 2. pr list-comments & pr mark-comment operate on SECRETARY_STATE_DIR only
+        # 2. pr list-comments & pr mark-comment operate on AGY_SECRETARY_STATE_DIR only
         rc_list, list_data = self._run_ctl(["pr", "list-comments"], cwd=self.git_repo)
         self.assertEqual(rc_list, 0, list_data)
         self.assertTrue(list_data["ok"])
@@ -438,7 +455,7 @@ else:
         )
         self.assertEqual(proc.returncode, 0, f"agy plugin validate failed: {proc.stderr or proc.stdout}")
         report = json.loads(proc.stdout)
-        self.assertEqual(report.get("name"), "secretary")
+        self.assertEqual(report.get("name"), "agy-secretary")
         self.assertEqual((report.get("components") or {}).get("skills"), 1)
         errors_or_warnings = [
             f

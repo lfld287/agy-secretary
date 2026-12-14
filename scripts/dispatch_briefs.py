@@ -110,7 +110,7 @@ def _build_swarm_opener(brief: str, *, swarm_addon_path: str) -> str:
 def build_swarm_launch_opener(brief: str) -> str:
     """Build explicit /swarm coordinator activation opener for antigravity launch."""
     swarm_addon_path = os.path.expanduser(
-        "~/.gemini/config/plugins/gbstack/rules/swarm-addon.md"
+        "~/.gemini/config/plugins/agy-fleet/rules/swarm-addon.md"
     )
     return _build_swarm_opener(brief, swarm_addon_path=swarm_addon_path)
 

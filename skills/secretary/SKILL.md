@@ -1,25 +1,25 @@
 ---
 name: secretary
-description: 触发即进入轻量秘书模式：一步拉取外部雷达简报（PR / Orca / 可选 Linear）、通过 Orca 安全派发工作区员工（dispatch），并按需启用可选本地工作台账本与整理。平时零上下文，仅 `/secretary` 手动触发。
+description: 仅用户显式调用 /secretary 时进入，不自动加载。
 disable-model-invocation: true
 ---
 
 # Secretary（轻量秘书模式）
 
-`<PLUGIN_ROOT>` 为本 `SKILL.md` 所在路径向上两级目录。以下命令中 `--workbench` **全部可选**（自动检测当前目录 `.secretary/workbench.json`，未初始化时轻量零污染运行）：
+仅用户显式调用 `/secretary`（或 `/agy-secretary:secretary`）时进入。普通会话、其他 Agent 和派出的员工不继承秘书职责，不代记。
 
-```bash
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py <command> [args...]
-```
+- 同一会话激活后，轮首短提示标明秘书身份和当前绑定台。压缩后按需回读本文件和同台相关记录，继续当前任务。不重跑启动流程，不自动巡检，也不按轮次或定时复盘。
+- 仅在**当前绑定且已初始化**的工作台记录。`DIR` 用提示中的绑定根绝对路径；即使工作目录改变，也给下文及参考中的 CLI 子命令加 `--workbench "DIR"`，文件用该根下的绝对路径。`<PLUGIN_ROOT>` 为本文件所在目录向上两级。
+- 未绑定或工作台失效时只用轻量模式，不写工作台记录、不自动建台。若 CLI 会默认选中当前目录的其他工作台，先停下确认。仅用户明确要求时执行 `workbench init`；初始化或切换后请用户用 `/secretary --workbench DIR` 重新进入。
 
 ## 1. 一步进入（`/secretary`）
 
-1. **一条命令拉取简报**（PR、Orca worktrees、可选本地待办）：
+1. **仅进入或重进时**按轮首提示执行一次启动简报（PR、Orca worktrees、可选本地待办）：
    ```bash
    python3 <PLUGIN_ROOT>/scripts/secretaryctl.py brief --format markdown
    ```
    可选参数：`--scope involves|author|review-requested`、`--repo owner/name`、`--with-screens`、`--no-required-checks`。
-2. **Linear 快照导入（仅当 `capabilities.linear == true` 时）**：用 Linear MCP 拉取 `assignee="me"` 活跃事项（上限 20，排除 Done/Canceled），裁剪为最小 JSON 数组写入临时快照文件（已初始化工作台写 `inbox/linear.json`；无工作台轻量模式写对话 artifact 目录如 `<artifactDir>/scratch/linear.json`，避免污染业务仓）后执行：
+2. **Linear 快照导入（仅当 `capabilities.linear == true` 时）**：用 Linear MCP 拉取 `assignee="me"` 活跃事项（上限 20，排除 Done/Canceled），裁剪为最小 JSON 数组写入临时快照文件（已绑定台写 `DIR/inbox/linear.json`；无工作台轻量模式写对话 artifact 目录如 `<artifactDir>/scratch/linear.json`，避免污染业务仓）后执行：
    ```bash
    python3 <PLUGIN_ROOT>/scripts/secretaryctl.py radar ingest-linear --file <linear_json_path> --replace
    ```
@@ -28,7 +28,7 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py <command> [args...]
 ## 2. 红线边界
 
 - **黑名单（严禁执行）**：改写外部业务仓代码、任何 git 写操作（`commit`/`push`/`checkout`/`reset`/`rebase`/`merge`/`add`/`rm`）、构建测试命令（`npm`/`pytest`/`cargo`/`go test` 等）、本地会话用 `swarm add` 跨目录操作外部 worktree、直接编辑 `.secretary/*` 或渲染视图（`DASHBOARD.md`/`TASKS.md`/`EMPLOYEES.md`）。
-- **放行范围**：日常只读命令与管道直接放行；已初始化工作台的 `inbox/`、`notes/`、`recipes/` 为自由写作区。
+- **放行范围**：日常只读命令与管道直接放行；当前绑定台的 `inbox/`、`notes/`、`recipes/` 为自由写作区。
 
 ## 3. 场景化安全派单（`dispatch`）
 
@@ -42,20 +42,27 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py dispatch \
 
 - **下游流程**：改动类（`check-comments`/`fix-ci`/`fix-conflict`/`create-pr` 等）走 **`plan -> work -> cross review`**；纯评审（`review-pr`）走只读 **`cross review`**。
 - **确定性退出码**：`0` 成功、`1` 运行错误、`2` 参数错误、`3` 需人工介入（`needs_human`）、`4` 目标忙碌跳过（`skip_busy`）。
-- **查看进展**：已初始化工作台可用 `employee list` 查看员工账本；无工作台轻量模式用 `employee screen --terminal <term_id> --lines 40` 或 `brief --with-screens` 查看终端进展。
+- **查看进展**：已绑定台可用 `employee list` 查看员工账本；无工作台轻量模式用 `employee screen --terminal <term_id> --lines 40` 或 `brief --with-screens` 查看终端进展。
 
 ## 4. 可选工作台（账本、提醒与整理）
 
-需持久化待办、笔记或能力开关时，显式初始化工作台：
+遇到以下自然节点，**主动择要更新，不等用户说“记下来”**。先查同台对应事项或主题文件，优先更新原记录，缺少才新增；无变化不写，不照抄雷达或员工账本。后续处理同一问题时按需回读。
+
+- **项目进展、阻塞或下一步有实质变化**：在 `DIR/notes/<项目>.md` 更新现状、依据和待跟进点，保留日期与必要链接。
+- **用户明确交代待办、提醒、跟进或尚待拍板的问题**：分别用 `todo`、`reminder`、`followup`、`decision`。先 `item list`，已有事项按 ID `item update`，没有才 `item add`。用户已确认的决定写入对应项目笔记，已有待决项则标 `done`，不要新建待决项。
+- **用户明确的长期偏好或固定流程**：更新 `DIR/recipes/<主题>.md`，注明适用范围；一次性要求不推广成惯例。
+
+只记核实的事实和用户明确说过、对后续有用的内容。不记猜测、聊天流水、敏感信息或用户禁止记录的内容。记录不是执行授权；无台或写入失败时不得声称已记。
 
 ```bash
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py workbench init [--workbench DIR] [--force]
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config show | set [--orca on|off] [--github on|off] [--linear on|off] [--pr-comments on|off]
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py item add --kind <todo|reminder|followup|decision> --title "<标题>" [--priority urgent|normal|low] [--due <ISO8601>]
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py item update --id <ID> [--status open|snoozed|done|canceled]
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py item list [--status ...] [--kind ...]
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py inbox archive --file <filename> --dest <archive|notes>
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py tidy
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py workbench init --workbench "<用户指定的绝对路径>" [--force]
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config show --workbench "DIR"
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config set --workbench "DIR" [--orca on|off] [--github on|off] [--linear on|off] [--pr-comments on|off]
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py item list --workbench "DIR" [--status ...] [--kind ...]
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py item update --workbench "DIR" --id <ID> [--status open|snoozed|done|canceled] [--detail "<详情>"] [--due <ISO8601>]
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py item add --workbench "DIR" --kind <todo|reminder|followup|decision> --title "<标题>" [--priority urgent|normal|low] [--due <ISO8601>]
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py inbox archive --workbench "DIR" --file <filename> --dest <archive|notes>
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py tidy --workbench "DIR"
 ```
 
 - **L1 尾部提醒**：仅到期 `urgent` 事项触发 `PreInvocation` 注入时，先完整回答用户当前问题，仅在文末附注 1–2 行提醒，绝不打断当前主题。

@@ -11,8 +11,8 @@ _PLUGIN_ROOT = os.path.dirname(_SCRIPT_DIR)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-_ENTER_CMD_RE = re.compile(r"^/(?:secretary:)?secretary(?:\s+(.*))?$")
-_EXIT_CMD_RE = re.compile(r"^/(?:secretary:)?secretary\s+(?:exit|off)(?:\s|$)")
+_ENTER_CMD_RE = re.compile(r"^/(?:agy-secretary:)?secretary(?:\s+(.*))?$")
+_EXIT_CMD_RE = re.compile(r"^/(?:agy-secretary:)?secretary\s+(?:exit|off)(?:\s|$)")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 _FREE_WRITE_DIRS = frozenset({"inbox", "notes", "recipes"})
@@ -137,19 +137,14 @@ def _plugin_root() -> str:
     return os.path.abspath(env_root) if env_root else _PLUGIN_ROOT
 
 
-def _sanitize_id(raw: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", raw.strip())
-    return cleaned or "default"
-
-
 def _session_file_path(payload: dict[str, Any]) -> str:
-    conv_id = _sanitize_id(str(payload.get("conversationId") or "default"))
     art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
     if art_dir:
         return os.path.join(os.path.abspath(art_dir), "scratch", "secretary_session.json")
     plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
     if not plugin_data:
-        plugin_data = os.path.expanduser("~/.local/state/secretary")
+        plugin_data = os.path.expanduser("~/.local/state/agy-secretary")
+    conv_id = re.sub(r"[^A-Za-z0-9._-]", "_", payload["conversationId"])
     return os.path.join(os.path.abspath(plugin_data), "sessions", f"{conv_id}.json")
 
 
@@ -163,14 +158,46 @@ def _default_session(conv_id: str) -> dict[str, Any]:
     }
 
 
-def _load_active_session(path: str, conv_id: str) -> dict[str, Any] | None:
-    import state_store
-
-    data, _ = state_store.load_json_safe(path, lambda: _default_session(conv_id))
-    if isinstance(data, dict) and data.get("state") == "INACTIVE":
+def _load_active_session(path: str, conv_id: str, *, entering: bool = False) -> dict[str, Any] | None:
+    # Never replace a broken or foreign session with an ACTIVE default. Only an
+    # explicit entry may create one in a vacant slot or replace legacy INACTIVE.
+    if not os.path.lexists(path):
+        return _default_session(conv_id) if entering else None
+    if os.path.islink(path) or not os.path.isfile(path):
         return None
-    if not isinstance(data, dict) or data.get("conversationId") != conv_id:
-        data = _default_session(conv_id)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("state") == "INACTIVE" and data.get("conversationId", conv_id) == conv_id:
+        return _default_session(conv_id) if entering else None
+
+    # Existing v2 sessions have no explicit state field.
+    steps = data.get("maxObservedSteps")
+    buckets = data.get("injectedBuckets")
+    if (
+        data.get("conversationId") != conv_id
+        or type(data.get("schemaVersion")) is not int
+        or data["schemaVersion"] != 2
+        or data.get("state", "ACTIVE") != "ACTIVE"
+        or type(steps) is not int
+        or steps < 0
+        or not isinstance(buckets, dict)
+        or "workbenchRoot" not in data
+    ):
+        return None
+    root = data["workbenchRoot"]
+    if root is not None and not (
+        isinstance(root, str) and root.isprintable() and os.path.isabs(root) and os.path.normpath(root) == root
+    ):
+        return None
+    if "urgent_due" in buckets:
+        due = buckets["urgent_due"]
+        if not isinstance(due, dict) or not all(isinstance(due.get(k), str) for k in ("ts", "hash")):
+            return None
     return data
 
 
@@ -180,8 +207,11 @@ def _save_session(path: str, session: dict[str, Any]) -> None:
     state_store.atomic_write_json(path, session)
 
 
-def _system_step(text: str) -> dict[str, Any]:
-    return {"systemMessage": {"systemMessage": text}}
+def _inject(text: str) -> dict[str, Any]:
+    return {
+        "injectSteps": [{"systemMessage": {"systemMessage": text}}],
+        "terminationBehavior": "",
+    }
 
 
 def _resolve_safe_path(raw_path: str, base_dir: str) -> str:
@@ -989,41 +1019,56 @@ def _check_run_command(
     return worst
 
 
-def _parse_secretary_enter_args(raw_args: str, cwd: str) -> tuple[str | None, str | None]:
-    """Parse optional '--workbench DIR' from /secretary args. Returns (wb_arg_real, raw_flag_value)."""
+def _enter_target(raw_args: str, cwd: str) -> str | None:
+    """Resolve a single target for both the binding and brief, never the hook's own cwd."""
     import shlex
 
-    if not raw_args:
-        return (os.path.realpath(cwd) if cwd else None), None
     try:
-        tokens = shlex.split(raw_args)
-    except ValueError:
-        tokens = raw_args.split()
-    raw_wb: str | None = None
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok == "--workbench" and i + 1 < len(tokens):
-            raw_wb = tokens[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--workbench="):
-            raw_wb = tok.split("=", 1)[1]
-            i += 1
-            continue
-        i += 1
-    if raw_wb is not None:
-        base = os.path.realpath(cwd) if cwd else os.getcwd()
-        resolved = _resolve_safe_path(raw_wb, base)
-        return os.path.realpath(resolved), resolved
-    return (os.path.realpath(cwd) if cwd else None), None
+        tokens = iter(shlex.split(raw_args))
+        target = None
+        for token in tokens:
+            if token != "--workbench" and not token.startswith("--workbench="):
+                continue
+            if target is not None:
+                return None
+            target = next(tokens, "") if token == "--workbench" else token.split("=", 1)[1]
+            if not target.strip() or target.startswith("--"):
+                return None
+        target = os.path.expanduser(target if target is not None else cwd)
+        if not os.path.isabs(target) and not os.path.isabs(cwd):
+            return None
+        resolved = _resolve_safe_path(target, cwd)
+        if not resolved.isprintable() or (os.path.exists(resolved) and not os.path.isdir(resolved)):
+            return None
+        return resolved
+    except (ValueError, OSError):
+        return None
+
+
+def _bound_root(target: str | None) -> str | None:
+    if target and os.path.realpath(target) == target:
+        if os.path.isfile(os.path.join(target, _SECRETARY_DIR, _WORKBENCH_CONFIG)):
+            return target
+    return None
+
+
+def _role_text(root: str | None) -> str:
+    import shlex
+
+    skill = os.path.join(_plugin_root(), "skills", "secretary", "SKILL.md")
+    if root:
+        policy = (
+            f"当前绑定工作台：--workbench {shlex.quote(root)}。"
+            "遇项目实质变化、用户明确交代或定案，在该台先查后择要更新记录，无变化不写。"
+        )
+    else:
+        policy = "未绑定工作台，不持久化项目或用户记录。"
+    return f"本轮你是秘书（ACTIVE）。{policy}规则缺失时按需读 {skill}，不重跑启动。"
 
 
 def _build_reanchor_text(workbench_root: str | None) -> str:
-    skill_path = os.path.join(_plugin_root(), "skills", "secretary", "SKILL.md")
     urgent_str = "无"
     emp_str = "无"
-    wb_label = workbench_root or "(未绑定)"
     if workbench_root:
         import state_store
         import workbench
@@ -1044,14 +1089,12 @@ def _build_reanchor_text(workbench_root: str | None) -> str:
         emp_str = ", ".join(f"{e.get('id')}:{e.get('status')}" for e in active_emps[:5]) or "无"
 
     return (
-        "<secretary_reanchor>\n"
-        f"workbenchRoot: {wb_label}\n"
-        f"SKILL.md: {skill_path}\n"
+        "<agy-secretary_reanchor>\n"
         "核心红线: 严禁直接修改 .secretary/ 或 DASHBOARD.md/TASKS.md/EMPLOYEES.md；"
         "严禁在外部业务仓写代码/执行构建单测/Git写操作；状态变更统一经 secretaryctl.py。\n"
         f"当前 urgent 事项: {urgent_str}\n"
         f"当前活跃员工: {emp_str}\n"
-        "</secretary_reanchor>"
+        "</agy-secretary_reanchor>"
     )
 
 
@@ -1100,122 +1143,70 @@ def _evaluate_urgent_l1(
     return msg, True
 
 
-def _handle_pre_invocation(
-    payload: dict[str, Any], session_path: str, session_exists: bool, now_ts: float
-) -> dict[str, Any]:
-    invocation_num = int(payload.get("invocationNum") or 0)
-    if invocation_num != 0:
+def _handle_pre_invocation(payload: dict[str, Any], session_path: str, now_ts: float) -> dict[str, Any]:
+    invocation_num = payload.get("invocationNum")
+    if type(invocation_num) is not int or invocation_num != 0:
         return {}
 
     text = str(payload.get("lastUserInput") or "").strip()
-    conv_id = str(payload.get("conversationId") or "default")
-
-    # Zero-import INACTIVE fast path when session file does not exist
-    session = _load_active_session(session_path, conv_id) if session_exists else None
-
+    # Only the leading command line carries flags. Later lines are the user's task.
+    command = text.splitlines()[0] if text else ""
+    exiting = _EXIT_CMD_RE.match(command)
+    enter = None if exiting else _ENTER_CMD_RE.match(command)
+    session = _load_active_session(session_path, payload["conversationId"], entering=bool(enter))
     if session is None:
-        if _EXIT_CMD_RE.match(text):
-            return {}
-        m = _ENTER_CMD_RE.match(text)
-        if not m:
-            return {}
+        if enter:
+            return _inject("会话记录冲突或损坏，未进入秘书模式。停止启动，不执行简报或记录；请用户在新会话重试。")
+        return {}
 
-        import shlex
-
-        cwd = str(payload.get("cwd") or "").strip()
-        target_dir, explicit_wb = _parse_secretary_enter_args(m.group(1) or "", cwd)
-        wb_root: str | None = None
-        if target_dir and os.path.isfile(os.path.join(target_dir, _SECRETARY_DIR, _WORKBENCH_CONFIG)):
-            wb_root = target_dir
-
-        session = _default_session(conv_id)
-        session["workbenchRoot"] = wb_root
-        session["maxObservedSteps"] = int(payload.get("initialNumSteps") or 0)
-        _save_session(session_path, session)
-
-        ctl = shlex.quote(os.path.join(_plugin_root(), "scripts", "secretaryctl.py"))
-        wb_opt = f" --workbench {shlex.quote(explicit_wb)}" if explicit_wb else ""
-        return {
-            "injectSteps": [
-                _system_step(
-                    f"已进入秘书模式（ACTIVE，workbenchRoot: {wb_root or '无'}）。"
-                    f"请先运行 `python3 {ctl} brief --format markdown{wb_opt}` 获取当前工作台简报与规则。"
-                )
-            ],
-            "terminationBehavior": "",
-        }
-
-    # ACTIVE state
-    if _EXIT_CMD_RE.match(text):
+    if exiting:
         try:
             os.remove(session_path)
         except FileNotFoundError:
             pass
-        return {
-            "injectSteps": [_system_step("已退出秘书模式，所有工具限制已解除。")],
-            "terminationBehavior": "",
-        }
+        return _inject("已退出秘书模式。此前的秘书身份和规则均已失效，秘书工具限制已解除。")
 
-    m = _ENTER_CMD_RE.match(text)
-    if m:
+    prev_max = session["maxObservedSteps"]
+    steps = payload.get("initialNumSteps")
+    if type(steps) is not int or steps < 0:
+        steps = prev_max
+    session["maxObservedSteps"] = steps
+
+    target = session["workbenchRoot"]
+    if enter:
+        target = _enter_target(enter.group(1) or "", str(payload.get("cwd") or ""))
+    root = _bound_root(target)
+    changed = root != session["workbenchRoot"]
+    if changed:
+        session["workbenchRoot"] = root
+        session["injectedBuckets"] = {}
+
+    message = _role_text(root)
+    dirty = changed or steps != prev_max
+    if enter:
         import shlex
 
-        cwd = str(payload.get("cwd") or "").strip()
-        target_dir, explicit_wb = _parse_secretary_enter_args(m.group(1) or "", cwd)
-        if target_dir and os.path.isfile(os.path.join(target_dir, _SECRETARY_DIR, _WORKBENCH_CONFIG)):
-            session["workbenchRoot"] = target_dir
-            _save_session(session_path, session)
-        ctl = shlex.quote(os.path.join(_plugin_root(), "scripts", "secretaryctl.py"))
-        wb_opt = f" --workbench {shlex.quote(explicit_wb)}" if explicit_wb else ""
-        return {
-            "injectSteps": [
-                _system_step(
-                    f"秘书模式已处于 ACTIVE（workbenchRoot: {session.get('workbenchRoot') or '无'}）。"
-                    f"请运行 `python3 {ctl} brief --format markdown{wb_opt}`。"
-                )
-            ],
-            "terminationBehavior": "",
-        }
-
-    initial_steps = int(payload.get("initialNumSteps") or 0)
-    prev_max = int(session.get("maxObservedSteps") or 0)
-    wb_root = session.get("workbenchRoot")
-
-    if text.startswith("/compact") or initial_steps < prev_max:
-        session["maxObservedSteps"] = initial_steps
-        _save_session(session_path, session)
-        return {
-            "injectSteps": [_system_step(_build_reanchor_text(wb_root))],
-            "terminationBehavior": "",
-        }
-
-    dirty = False
-    if initial_steps > prev_max:
-        session["maxObservedSteps"] = initial_steps
         dirty = True
-
-    if wb_root:
-        l1_msg, l1_dirty = _evaluate_urgent_l1(wb_root, session, now_ts)
+        if target:
+            ctl = shlex.quote(os.path.join(_plugin_root(), "scripts", "secretaryctl.py"))
+            message += f"\n本次进入先取一次简报：`python3 {ctl} brief --format markdown --workbench {shlex.quote(target)}`。"
+        else:
+            message += "\n工作台目标无效，停止启动，不执行简报；请用户指定有效的 --workbench 路径重新进入。"
+    elif text.startswith("/compact") or steps < prev_max:
+        message += "\n" + _build_reanchor_text(root)
+    elif root:
+        l1_msg, l1_dirty = _evaluate_urgent_l1(root, session, now_ts)
         dirty = dirty or l1_dirty
         if l1_msg:
-            _save_session(session_path, session)
-            return {
-                "injectSteps": [_system_step(l1_msg)],
-                "terminationBehavior": "",
-            }
+            message += "\n" + l1_msg
 
     if dirty:
         _save_session(session_path, session)
-    return {}
+    return _inject(message)
 
 
 def _handle_pre_tool_use(payload: dict[str, Any], session_path: str) -> dict[str, Any]:
-    # Zero-import INACTIVE fast path
-    if not os.path.exists(session_path):
-        return {"decision": "allow"}
-
-    conv_id = str(payload.get("conversationId") or "default")
-    session = _load_active_session(session_path, conv_id)
+    session = _load_active_session(session_path, payload["conversationId"])
     if session is None:
         return {"decision": "allow"}
     tool_call = payload.get("toolCall") or {}
@@ -1223,7 +1214,7 @@ def _handle_pre_tool_use(payload: dict[str, Any], session_path: str) -> dict[str
     args = tool_call.get("args") or {}
     cwd = str(payload.get("cwd") or "")
     art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
-    wb_root = session.get("workbenchRoot")
+    wb_root = _bound_root(session["workbenchRoot"])
 
     if tool_name in ("write_file", "edit_file"):
         raw_path = str(args.get("Path") or args.get("path") or "")
@@ -1247,6 +1238,10 @@ def dispatch_hook(payload: dict[str, Any], now_ts: float | None = None) -> dict[
     if event not in ("PreInvocation", "PreToolUse"):
         return {}
 
+    conv_id = payload.get("conversationId")
+    if not isinstance(conv_id, str) or not conv_id or conv_id != conv_id.strip() or not conv_id.isprintable():
+        return {"decision": "allow"} if event == "PreToolUse" else {}
+
     session_path = _session_file_path(payload)
     if event == "PreToolUse":
         return _handle_pre_tool_use(payload, session_path)
@@ -1254,7 +1249,7 @@ def dispatch_hook(payload: dict[str, Any], now_ts: float | None = None) -> dict[
     import time
 
     ts = time.time() if now_ts is None else float(now_ts)
-    return _handle_pre_invocation(payload, session_path, os.path.exists(session_path), ts)
+    return _handle_pre_invocation(payload, session_path, ts)
 
 
 def main() -> int:
@@ -1268,11 +1263,11 @@ def main() -> int:
         event = str(payload.get("hookEventName") or "")
         result = dispatch_hook(payload)
     except Exception as exc:  # noqa: BLE001
-        print(f"[secretary-hook] error ({event or 'unknown'}): {exc}", file=sys.stderr)
+        print(f"[agy-secretary-hook] error ({event or 'unknown'}): {exc}", file=sys.stderr)
         if event == "PreToolUse" or '"PreToolUse"' in raw:
             result = {
                 "decision": "ask",
-                "reason": "secretary hook 内部异常，请人工确认",
+                "reason": "agy-secretary hook 内部异常，请人工确认",
             }
         else:
             result = {}

@@ -61,17 +61,17 @@ def resolve_default_state_dir() -> str:
     """Resolve the lightweight default state directory without creating it.
 
     Priority:
-    1. $SECRETARY_STATE_DIR (if non-empty)
+    1. $AGY_SECRETARY_STATE_DIR (if non-empty)
     2. $PLUGIN_DATA/state (if $PLUGIN_DATA is non-empty)
-    3. ~/.local/state/secretary
+    3. ~/.local/state/agy-secretary
     """
-    sec_dir = os.environ.get("SECRETARY_STATE_DIR", "").strip()
+    sec_dir = os.environ.get("AGY_SECRETARY_STATE_DIR", "").strip()
     if sec_dir:
         return os.path.abspath(os.path.expanduser(sec_dir))
     plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
     if plugin_data:
         return os.path.abspath(os.path.join(os.path.expanduser(plugin_data), "state"))
-    return os.path.abspath(os.path.expanduser("~/.local/state/secretary"))
+    return os.path.abspath(os.path.expanduser("~/.local/state/agy-secretary"))
 
 
 def parse_iso_ts(value: str | None) -> float | None:

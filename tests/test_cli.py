@@ -35,7 +35,7 @@ class TestSecretaryCli(unittest.TestCase):
         self._env_patch = mock.patch.dict(
             os.environ,
             {
-                "SECRETARY_STATE_DIR": self.state_dir,
+                "AGY_SECRETARY_STATE_DIR": self.state_dir,
                 "HOME": self.base_dir,
             },
         )
@@ -66,7 +66,7 @@ class TestSecretaryCli(unittest.TestCase):
 
     def _run_subproc(self, argv: list[str], cwd: str) -> tuple[int, str, str]:
         env = os.environ.copy()
-        env["SECRETARY_STATE_DIR"] = self.state_dir
+        env["AGY_SECRETARY_STATE_DIR"] = self.state_dir
         env["HOME"] = self.base_dir
         proc = subprocess.run(
             [sys.executable, CTL_PATH, *argv],

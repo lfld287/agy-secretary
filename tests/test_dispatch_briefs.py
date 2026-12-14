@@ -288,17 +288,17 @@ class TestFormatEmployeePrompt(unittest.TestCase):
         opener = db.build_swarm_launch_opener(brief)
         self.assertIn("/swarm", opener)
         self.assertIn("SKILL.md", opener)
-        self.assertIn("swarm-addon.md", opener)
+        self.assertIn("agy-fleet/rules/swarm-addon.md", opener)
         self.assertTrue(opener.endswith(brief))
 
         ag_launch = db.format_employee_prompt(
             brief,
             agent="antigravity",
             route_mode="launch",
-            plugin_root="/opt/gbstack",
+            plugin_root="/opt/agy-fleet",
         )
         self.assertIn("/swarm", ag_launch)
-        self.assertIn("/opt/gbstack/rules/swarm-addon.md", ag_launch)
+        self.assertIn("/opt/agy-fleet/rules/swarm-addon.md", ag_launch)
         self.assertTrue(ag_launch.endswith(brief))
 
         ag_reuse = db.format_employee_prompt(

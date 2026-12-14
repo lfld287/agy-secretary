@@ -2,21 +2,21 @@
 
 ## 1. 工作台初始化与能力配置
 
-如需持久化账本、自定义能力开关或剧本，先在工作台目录执行 `workbench init`（配置保存在 `.secretary/workbench.json`，后续命令在同目录自动检测，`--workbench` 可选）：
+仅应用户明确要求初始化指定目录，随后请用户用 `/secretary --workbench DIR` 重新进入。以下配置和剧本仅用于当前绑定且已初始化的工作台。`DIR` 代入绑定根绝对路径，剧本中简写的命令也要带 `--workbench "DIR"`，文件路径相对此根展开为绝对路径。
 
 ```bash
-# 初始化当前目录为秘书工作台（含 .git 的业务仓需显式加 --force）
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py workbench init [--force]
+# 初始化用户指定的目录（含 .git 的业务仓需显式加 --force）
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py workbench init --workbench "<用户指定的绝对路径>" [--force]
 
 # 查看当前工作台配置
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config show
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config show --workbench "DIR"
 
 # 按需启停外部能力（on | off）
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config set \
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config set --workbench "DIR" \
   --orca on --github off --linear off --pr-comments off
 
 # 调整归档天数与 Linear 默认过滤范围
-python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config set \
+python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config set --workbench "DIR" \
   --archive-days 14 --linear-team ENG --linear-project "Q4 Core"
 ```
 
@@ -57,5 +57,5 @@ python3 <PLUGIN_ROOT>/scripts/secretaryctl.py config set \
 
 ## 3. 复用与维护约定
 
-- 每次在已初始化工作台执行 `/secretary` 时，先检查 `recipes/` 下是否存在对应剧本；若用户提出新的固定偏好（如默认过滤某个 Linear 团队或调整简报段落），优先更新 `recipes/<slug>.md` 与 `config set`，确保跨会话稳定复用。
+- 按需回读同台对应剧本。用户明确长期偏好（如默认筛选某个 Linear 团队或调整简报段落）时，先查后更新同主题剧本，无变化不写。记录偏好不等于授权改配置或启动巡检。
 - `recipes/` 与 `notes/`、`inbox/` 同属工作台自由写作区，可直接使用 `write_file` / `edit_file` 维护，无需经 `secretaryctl.py`。

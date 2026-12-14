@@ -25,7 +25,7 @@ class TestPluginManifest(unittest.TestCase):
         with open(manifest_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         self.assertEqual(set(data.keys()), {"name", "version", "description"})
-        self.assertEqual(data["name"], "secretary")
+        self.assertEqual(data["name"], "agy-secretary")
         self.assertEqual(data["version"], "0.1.0")
         self.assertTrue(isinstance(data["description"], str) and data["description"])
 
@@ -467,7 +467,7 @@ class TestWorkbenchContextAndConfig(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "SECRETARY_STATE_DIR": custom_sec,
+                    "AGY_SECRETARY_STATE_DIR": custom_sec,
                     "PLUGIN_DATA": plugin_data,
                     "HOME": fake_home,
                 },
@@ -480,7 +480,7 @@ class TestWorkbenchContextAndConfig(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "SECRETARY_STATE_DIR": "   ",
+                    "AGY_SECRETARY_STATE_DIR": "   ",
                     "PLUGIN_DATA": plugin_data,
                     "HOME": fake_home,
                 },
@@ -494,7 +494,7 @@ class TestWorkbenchContextAndConfig(unittest.TestCase):
             with mock.patch.dict(
                 os.environ,
                 {
-                    "SECRETARY_STATE_DIR": "",
+                    "AGY_SECRETARY_STATE_DIR": "",
                     "PLUGIN_DATA": "",
                     "HOME": fake_home,
                 },
@@ -502,7 +502,7 @@ class TestWorkbenchContextAndConfig(unittest.TestCase):
             ):
                 self.assertEqual(
                     state_store.resolve_default_state_dir(),
-                    os.path.abspath(os.path.join(fake_home, ".local", "state", "secretary")),
+                    os.path.abspath(os.path.join(fake_home, ".local", "state", "agy-secretary")),
                 )
 
     def test_resolve_workbench_initialized_vs_lightweight_git_repo(self) -> None:
@@ -522,7 +522,7 @@ class TestWorkbenchContextAndConfig(unittest.TestCase):
             os.makedirs(os.path.join(repo_dir, ".git"))
             sec_state_dir = os.path.join(tmp, "light-state")
             with mock.patch.dict(
-                os.environ, {"SECRETARY_STATE_DIR": sec_state_dir}, clear=False
+                os.environ, {"AGY_SECRETARY_STATE_DIR": sec_state_dir}, clear=False
             ):
                 ctx_repo = workbench.resolve_workbench(cwd=repo_dir)
 
