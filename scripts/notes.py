@@ -16,7 +16,11 @@ _REVISION = re.compile(r"[0-9a-f]{64}")
 
 def require_secretary(root: str) -> None:
     """Allow only the secretary process running directly inside its workbench."""
-    if (root != os.getcwd() or wb.check_env_is_employee()
+    try:
+        same = isinstance(root, str) and os.path.samefile(root, os.getcwd())
+    except (OSError, ValueError):
+        same = False
+    if (not same or wb.check_env_is_employee()
             or any(name.startswith("AGY_SECRETARY_") for name in os.environ)):
         raise ValueError("Expected the current workbench directory and secretary role")
 

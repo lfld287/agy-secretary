@@ -202,6 +202,93 @@ class TestCLI(unittest.TestCase):
         for cmd in (("mail", "claim"), ("mail", "inbox"), ("mail", "watch", "--timeout", "0")):
             self.assertEqual(self._run(*cmd, env=sec_env, stdin_fd=r_fd)[0], 0, cmd)
 
+    def test_init_auto_activates_secretary_without_hijacking(self) -> None:
+        # 1. Without ANTIGRAVITY_CONVERSATION_ID, init leaves secretarySession as None.
+        desk_no_cid = self.base / "desk-no-cid"
+        desk_no_cid.mkdir()
+        rc, res, _ = self._run("init", cwd=str(desk_no_cid))
+        self.assertEqual((rc, res["ok"]), (0, True))
+        self.assertIsNone(employees.current_secretary_session(str(desk_no_cid)))
+
+        # 1b. Subagent (CID != ROOT_CID) or missing ROOT_CID does not auto-activate.
+        desk_sub = self.base / "desk-sub"
+        desk_sub.mkdir()
+        rc, res, _ = self._run(
+            "init", cwd=str(desk_sub),
+            env={"ANTIGRAVITY_CONVERSATION_ID": "sub-cid", "ANTIGRAVITY_ROOT_CONVERSATION_ID": "root-cid"},
+        )
+        self.assertEqual((rc, res["ok"]), (0, True))
+        self.assertIsNone(employees.current_secretary_session(str(desk_sub)))
+
+        desk_no_root = self.base / "desk-no-root"
+        desk_no_root.mkdir()
+        rc, res, _ = self._run(
+            "init", cwd=str(desk_no_root),
+            env={"ANTIGRAVITY_CONVERSATION_ID": "sec-only"},
+        )
+        self.assertEqual((rc, res["ok"]), (0, True))
+        self.assertIsNone(employees.current_secretary_session(str(desk_no_root)))
+
+        # 2. Cross-directory --workbench init does not auto-activate even with top-level CID.
+        desk_cross = self.base / "desk-cross"
+        desk_cross.mkdir()
+        rc, res, _ = self._run(
+            "init", "--workbench", str(desk_cross), cwd=str(self.base),
+            env={"ANTIGRAVITY_CONVERSATION_ID": "sec-cross", "ANTIGRAVITY_ROOT_CONVERSATION_ID": "sec-cross"},
+        )
+        self.assertEqual((rc, res["ok"]), (0, True))
+        self.assertIsNone(employees.current_secretary_session(str(desk_cross)))
+
+        # 3. With AGY_SECRETARY_* env present, init does not auto-activate.
+        desk_pref = self.base / "desk-pref"
+        desk_pref.mkdir()
+        rc, res, _ = self._run(
+            "init", cwd=str(desk_pref),
+            env={
+                "ANTIGRAVITY_CONVERSATION_ID": "sec-pref",
+                "ANTIGRAVITY_ROOT_CONVERSATION_ID": "sec-pref",
+                "AGY_SECRETARY_EXTRA": "1",
+            },
+        )
+        self.assertEqual((rc, res["ok"]), (0, True))
+        self.assertIsNone(employees.current_secretary_session(str(desk_pref)))
+
+        # 4. In-directory init with matching top-level CID/ROOT_CID auto-activates current session atomically.
+        rc, res, _ = self._run(
+            "init",
+            env={"ANTIGRAVITY_CONVERSATION_ID": "sec-auto-1", "ANTIGRAVITY_ROOT_CONVERSATION_ID": "sec-auto-1"},
+        )
+        self.assertEqual((rc, res["ok"], res["data"]["schemaVersion"]), (0, True, layout.SCHEMA_VERSION))
+        session = employees.current_secretary_session(self.root)
+        assert session is not None
+        self.assertEqual(session["conversationId"], "sec-auto-1")
+
+        # 5. Re-running init under a different top-level CID is a read-only no-op and never hijacks.
+        ledger_path = self.desk / ".secretary" / "state" / "ledger.json"
+        ino_active = ledger_path.stat().st_ino
+        rc, res, _ = self._run(
+            "init",
+            env={"ANTIGRAVITY_CONVERSATION_ID": "sec-other-2", "ANTIGRAVITY_ROOT_CONVERSATION_ID": "sec-other-2"},
+        )
+        self.assertEqual((rc, res["ok"]), (0, True))
+        self.assertEqual(ledger_path.stat().st_ino, ino_active)
+        session_after = employees.current_secretary_session(self.root)
+        assert session_after is not None
+        self.assertEqual(session_after["conversationId"], "sec-auto-1")
+        self.assertEqual(session_after["generation"], session["generation"])
+
+        # 6. After /secretary off (session is None), re-running init stays read-only no-op and does not re-activate.
+        employees.deactivate_secretary(self.root, "sec-auto-1")
+        self.assertIsNone(employees.current_secretary_session(self.root))
+        ino_off = ledger_path.stat().st_ino
+        rc, res, _ = self._run(
+            "init",
+            env={"ANTIGRAVITY_CONVERSATION_ID": "sec-other-3", "ANTIGRAVITY_ROOT_CONVERSATION_ID": "sec-other-3"},
+        )
+        self.assertEqual((rc, res["ok"]), (0, True))
+        self.assertEqual(ledger_path.stat().st_ino, ino_off)
+        self.assertIsNone(employees.current_secretary_session(self.root))
+
 
 if __name__ == "__main__":
     unittest.main()

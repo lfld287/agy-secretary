@@ -76,16 +76,22 @@ class TestEmployees(unittest.TestCase):
         self.assertEqual(argv[-2], "-i")
         prompt = argv[-1]
         self.assertIn(json.dumps(str(PACKAGE / "skills/secretary/references/employee.md")), prompt)
-        self.assertIn(shlex.quote(str(PACKAGE / "scripts/secretaryctl.py")), prompt)
-        self.assertIn("mail claim", prompt)
+        self.assertIn(f"python3 -B {shlex.quote(str(PACKAGE / 'scripts/secretaryctl.py'))} mail claim", prompt)
         self.assertNotIn("refs/heads/feat", prompt)
+
+        expected_settings = json.dumps({"trustedWorkspaces": [os.path.realpath(str(self.wt))]}, separators=(",", ":"))
+        agy_idx = argv.index(str(self.agy))
+        self.assertEqual(argv[agy_idx + 1:agy_idx + 3], ["--settings", expected_settings])
 
         # Execute the generated argv directly under dirty parent env to verify scrubbing.
         dirty = dict(os.environ, ANTIGRAVITY_CONVERSATION_ID="leak", AGY_SECRETARY_ROLE="secretary")
         out = subprocess.check_output(argv, cwd=res["cwd"], env=dirty).decode().split("\0")
         tree = wb.load(self.root)["trees"][emp_id]
         self.assertEqual(tree["relPath"], "worktrees/topic/app")
-        self.assertEqual(out[:8], [str(self.wt), "", "", self.root, emp_id, tree["generation"], "-i", prompt])
+        self.assertEqual(
+            out[:10],
+            [str(self.wt), "", "", self.root, emp_id, tree["generation"], "--settings", expected_settings, "-i", prompt],
+        )
         self.assertIn("worktrees/topic/app", (self.desk / "EMPLOYEES.md").read_text())
 
         # Real git worktree + custom agy_args & agy_bin.
@@ -106,6 +112,126 @@ class TestEmployees(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
             with self.assertRaises(ValueError):
                 employees.register(self.root, str(self.wt), replace=emp_id)
+
+    def test_settings_trusted_workspaces_injection_and_merge(self):
+        real_wt = os.path.realpath(str(self.wt))
+        extra1 = self.base / "extra1"
+        extra1.mkdir()
+        extra2 = self.base / "extra2"
+        extra2.mkdir()
+        sym_extra1 = self.base / "sym-extra1"
+        sym_extra1.symlink_to(extra1)
+
+        # --add-dir and --add-dir= paths are resolved via realpath and deduplicated into trustedWorkspaces.
+        res1 = employees.register(
+            self.root,
+            str(self.wt),
+            agy_args=["--add-dir", str(sym_extra1), f"--add-dir={extra2}", "--add-dir", str(extra1)],
+        )
+        argv1 = res1["argv"]
+        self.assertEqual(argv1.count("--settings"), 1)
+        idx1 = argv1.index("--settings")
+        self.assertLess(argv1.index(str(self.agy)), idx1)
+        self.assertLess(idx1, argv1.index("-i"))
+        self.assertEqual(
+            json.loads(argv1[idx1 + 1]),
+            {"trustedWorkspaces": [real_wt, os.path.realpath(str(extra1)), os.path.realpath(str(extra2))]},
+        )
+
+        # Existing --settings <json> is merged in place, preserving other keys and avoiding duplicates.
+        res2 = employees.register(
+            self.root,
+            str(self.wt),
+            replace=res1["id"],
+            agy_args=[
+                "--mode", "auto",
+                "--settings", json.dumps({"theme": "dark", "trustedWorkspaces": ["/existing", real_wt]}),
+                "--add-dir", str(sym_extra1),
+            ],
+        )
+        argv2 = res2["argv"]
+        self.assertEqual(sum(1 for a in argv2 if a == "--settings" or a.startswith("--settings=")), 1)
+        idx2 = argv2.index("--settings")
+        self.assertEqual(argv2[idx2 - 2:idx2], ["--mode", "auto"])
+        self.assertEqual(
+            json.loads(argv2[idx2 + 1]),
+            {"theme": "dark", "trustedWorkspaces": ["/existing", real_wt, os.path.realpath(str(extra1))]},
+        )
+
+        # Existing --settings=<json> is normalized to single --settings <compact_json> and preserves other keys.
+        res3 = employees.register(
+            self.root,
+            str(self.wt),
+            replace=res2["id"],
+            agy_args=[f"--settings={json.dumps({'model': 'pro'})}", f"--add-dir={extra2}"],
+        )
+        argv3 = res3["argv"]
+        self.assertEqual(sum(1 for a in argv3 if a == "--settings" or a.startswith("--settings=")), 1)
+        idx3 = argv3.index("--settings")
+        self.assertEqual(
+            argv3[idx3 + 1],
+            json.dumps({"model": "pro", "trustedWorkspaces": [real_wt, os.path.realpath(str(extra2))]}, separators=(",", ":")),
+        )
+
+        # Relative --add-dir / --add-dir= paths resolve against worktree_path (not secretary cwd).
+        shared_dir = self.wt.parent / "shared"
+        shared_dir.mkdir()
+        sub_dir = self.wt / "sub"
+        sub_dir.mkdir()
+        self.assertEqual(os.path.realpath(os.getcwd()), os.path.realpath(self.root))
+        res_rel = employees.register(
+            self.root,
+            str(self.wt),
+            replace=res3["id"],
+            agy_args=["--add-dir", "../shared", "--add-dir=./sub", "--add-dir", str(extra1)],
+        )
+        argv_rel = res_rel["argv"]
+        idx_rel = argv_rel.index("--settings")
+        self.assertEqual(
+            json.loads(argv_rel[idx_rel + 1]),
+            {
+                "trustedWorkspaces": [
+                    real_wt,
+                    os.path.realpath(str(shared_dir)),
+                    os.path.realpath(str(sub_dir)),
+                    os.path.realpath(str(extra1)),
+                ]
+            },
+        )
+
+        # Standalone '--' is rejected.
+        for sep_args in (["--"], ["--mode", "auto", "--", "--settings", "{}"]):
+            with self.subTest(sep_args=sep_args), self.assertRaisesRegex(ValueError, "Standalone '--' is not allowed"):
+                employees.register(self.root, str(self.wt), replace=res_rel["id"], agy_args=sep_args)
+
+        # Invalid --settings JSON explicitly states file paths are not supported.
+        for bad_json_args in (
+            ["--settings", "/tmp/settings.json"],
+            ["--settings=/tmp/settings.json"],
+            ["--settings", "{not-json"],
+            ["--settings=not-json"],
+        ):
+            with self.subTest(bad_json_args=bad_json_args), self.assertRaisesRegex(
+                ValueError, r"file paths are not supported"
+            ):
+                employees.register(self.root, str(self.wt), replace=res_rel["id"], agy_args=bad_json_args)
+
+        # Non-dict JSON, bad trustedWorkspaces type, duplicate --settings/--settings=, or missing values raise ValueError.
+        for bad_args in (
+            ["--settings", "[]"],
+            ["--settings", '{"trustedWorkspaces": "not-a-list"}'],
+            ["--settings", '{"trustedWorkspaces": [123]}'],
+            ["--settings", '{"trustedWorkspaces": null}'],
+            ["--settings"],
+            ["--settings", "{}", "--settings", "{}"],
+            ["--settings", "{}", "--settings={}"],
+            ["--settings={}", "--settings", "{}"],
+            ["--settings={}", "--settings={}"],
+            ["--add-dir"],
+            ["--add-dir="],
+        ):
+            with self.subTest(bad_args=bad_args), self.assertRaises(ValueError):
+                employees.register(self.root, str(self.wt), replace=res_rel["id"], agy_args=bad_args)
 
     def test_worktrees_boundaries_symlinks_and_apfs_case_alias(self):
         outside = self.base / "outside"

@@ -11,6 +11,7 @@ import re
 import secrets
 import stat
 import sys
+import time
 from typing import Any, Callable
 
 from layout import ENV_GENERATION, ENV_ID, ENV_ROOT, FIXED_DIRS, PR_INDEX, SCHEMA_VERSION
@@ -232,14 +233,14 @@ def _read(parent: int, name: str) -> tuple[dict, bytes]:
     if name == _CONFIG and data["schemaVersion"] in (1, 2):
         raise _Legacy("Legacy workbench; create a new workbench in a different empty directory")
     if data["schemaVersion"] != SCHEMA_VERSION:
-        raise ValueError(f"Unsupported {name} schema version")
+        raise ValueError(f"Unsupported {name} schema version: found {data['schemaVersion']}, expected {SCHEMA_VERSION}")
     _private(info, 0o600)
     return data, encoded
 
 
 def _validate_ledger(state: dict) -> None:
     if type(state.get("schemaVersion")) is not int or state["schemaVersion"] != SCHEMA_VERSION:
-        raise ValueError("Invalid ledger version")
+        raise ValueError(f"Invalid ledger version: found {state.get('schemaVersion')!r}, expected {SCHEMA_VERSION}")
     for field, record_type in _MAPS.items():
         records = state.get(field)
         if not isinstance(records, dict) or not all(
@@ -291,12 +292,19 @@ def _code_dir(path: str) -> str:
     return os.path.realpath(path)
 
 
-def init(root: str, roots: list[str] | None = None) -> dict:
+def init(root: str, roots: list[str] | None = None, *, activate_conversation_id: str | None = None) -> dict:
     """Initialize an empty desk. An existing v3 desk is a read-only no-op."""
     if roots is None:
         roots = []
     if not isinstance(roots, list):
         raise ValueError("Expected a list of code directories")
+    if activate_conversation_id is not None and (
+        not isinstance(activate_conversation_id, str)
+        or not activate_conversation_id.strip()
+        or activate_conversation_id != activate_conversation_id.strip()
+        or "\0" in activate_conversation_id
+    ):
+        raise ValueError("Invalid activate_conversation_id")
     with _locked(root, write=True) as desk:
         if _exists(desk, ".secretary"):
             with _child(desk, ".secretary", private=False) as sec:
@@ -310,7 +318,16 @@ def init(root: str, roots: list[str] | None = None) -> dict:
             os.mkdir(name, 0o700, dir_fd=desk)
         os.fsync(desk)
         with _child(desk, ".secretary") as sec:
-            empty = {"schemaVersion": SCHEMA_VERSION, **{k: {} for k in _MAPS}, "secretarySession": None}
+            session = (
+                {
+                    "conversationId": activate_conversation_id,
+                    "generation": secrets.token_hex(16),
+                    "activatedAt": time.time(),
+                }
+                if activate_conversation_id is not None
+                else None
+            )
+            empty = {"schemaVersion": SCHEMA_VERSION, **{k: {} for k in _MAPS}, "secretarySession": session}
             with _child(sec, "state", create=True) as folder:
                 _publish(folder, _LEDGER, _encode(empty), replace=False)
             with _child(sec, _WATCHERS, create=True):

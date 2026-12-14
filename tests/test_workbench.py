@@ -107,10 +107,38 @@ class TestWorkbench(unittest.TestCase):
                   self.desk / "TASKS.md", self.desk / "EMPLOYEES.md", self.desk / layout.PR_INDEX):
             self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600, f)
 
-        # Re-init is a read-only no-op.
+        # Re-init is a read-only no-op (even if activate_conversation_id is passed).
         ino_before = self.ledger.stat().st_ino
-        self.assertEqual(wb.init(self.root, []), cfg)
+        self.assertEqual(wb.init(self.root, [], activate_conversation_id="sec-late"), cfg)
         self.assertEqual(self.ledger.stat().st_ino, ino_before)
+        self.assertIsNone(wb.load(self.root)["secretarySession"])
+
+    def test_init_atomic_activate_conversation_id(self):
+        for bad_cid in ("", "   ", " padded ", "bad\0cid", 123):
+            with self.subTest(bad_cid=bad_cid), self.assertRaises(ValueError):
+                wb.init(self.root, activate_conversation_id=bad_cid)
+            self.assertFalse(self.sec.exists())
+
+        cfg = wb.init(self.root, [str(self.code)], activate_conversation_id="conv-init-1")
+        self.assertEqual(cfg, {"schemaVersion": layout.SCHEMA_VERSION, "roots": [str(self.code)]})
+        session = wb.load(self.root)["secretarySession"]
+        assert isinstance(session, dict)
+        self.assertEqual(session["conversationId"], "conv-init-1")
+        self.assertRegex(session["generation"], r"^[0-9a-f]{32}$")
+        self.assertIsInstance(session["activatedAt"], float)
+
+        # Re-init on an existing v3 desk stays a pure read-only no-op and keeps the existing session.
+        ino_active = self.ledger.stat().st_ino
+        self.assertEqual(wb.init(self.root, activate_conversation_id="conv-hijack"), cfg)
+        self.assertEqual(self.ledger.stat().st_ino, ino_active)
+        self.assertEqual(wb.load(self.root)["secretarySession"], session)
+
+        # After clearing secretarySession (e.g., /secretary off), re-init still stays a pure read-only no-op.
+        wb.mutate(self.root, lambda s: s.update(secretarySession=None))
+        ino_cleared = self.ledger.stat().st_ino
+        self.assertEqual(wb.init(self.root, activate_conversation_id="conv-reopen"), cfg)
+        self.assertEqual(self.ledger.stat().st_ino, ino_cleared)
+        self.assertIsNone(wb.load(self.root)["secretarySession"])
 
     def test_noop_transaction_suppresses_ledger_replace(self):
         wb.init(self.root)
@@ -139,6 +167,9 @@ class TestWorkbench(unittest.TestCase):
             with self.assertRaises(ValueError):
                 wb.probe(self.root)
             self.assertEqual(self.cfg.read_bytes(), bad)
+        self.cfg.write_bytes(b'{"schemaVersion": 4, "roots": []}\n')
+        with self.assertRaisesRegex(ValueError, r"found 4, expected 3"):
+            wb.probe(self.root)
         self.cfg.write_bytes(good_cfg)
 
         for bad in (b"{", b'{"schemaVersion": 3}',
@@ -150,6 +181,13 @@ class TestWorkbench(unittest.TestCase):
                 wb.load(self.root)
             self.assertEqual(self.ledger.read_bytes(), bad)
         self.ledger.write_bytes(good_ledger)
+        good_state = wb.load(self.root)
+        self.ledger.write_bytes(json.dumps(dict(good_state, schemaVersion=4)).encode())
+        with self.assertRaisesRegex(ValueError, r"found 4, expected 3"):
+            wb.load(self.root)
+        self.ledger.write_bytes(good_ledger)
+        with self.assertRaisesRegex(ValueError, r"Invalid ledger version: found 4, expected 3"):
+            wb._validate_ledger(dict(good_state, schemaVersion=4))
 
         self.ledger.chmod(0o644)
         with self.assertRaises(ValueError):

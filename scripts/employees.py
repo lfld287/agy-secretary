@@ -172,16 +172,81 @@ def _resolve_agy_bin(agy_bin: str | None) -> str:
     return resolved
 
 
-def _build_argv(canonical_root: str, emp_id: str, generation: str, abs_agy_bin: str,
-                extra_agy_args: list[str]) -> list[str]:
+def _merge_settings_args(worktree_path: str, extra_agy_args: list[str]) -> list[str]:
+    trusted_paths: list[str] = [os.path.realpath(worktree_path)]
+    normalized: list[str] = []
+    settings_index: int | None = None
+    settings_obj: dict[str, Any] | None = None
+
+    i = 0
+    while i < len(extra_agy_args):
+        arg = extra_agy_args[i]
+        _require(arg != "--", "Standalone '--' is not allowed in agy_args")
+        if arg == "--add-dir":
+            _require(i + 1 < len(extra_agy_args), "Expected a path after --add-dir")
+            add_path = extra_agy_args[i + 1]
+            trusted_paths.append(os.path.realpath(os.path.join(worktree_path, add_path)))
+            normalized.extend((arg, add_path))
+            i += 2
+        elif arg.startswith("--add-dir="):
+            add_path = arg[len("--add-dir="):]
+            _require(_nonempty(add_path), "Expected a non-empty path for --add-dir=")
+            trusted_paths.append(os.path.realpath(os.path.join(worktree_path, add_path)))
+            normalized.append(arg)
+            i += 1
+        elif arg == "--settings" or arg.startswith("--settings="):
+            _require(settings_index is None, "Duplicate --settings argument")
+            if arg == "--settings":
+                _require(i + 1 < len(extra_agy_args), "Expected a JSON object after --settings")
+                raw_settings = extra_agy_args[i + 1]
+                i += 2
+            else:
+                raw_settings = arg[len("--settings="):]
+                i += 1
+            try:
+                parsed = json.loads(raw_settings)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Expected inline JSON object for --settings (file paths are not supported)") from exc
+            _require(isinstance(parsed, dict), "Expected a JSON object for --settings")
+            settings_index = len(normalized)
+            settings_obj = dict(parsed)
+            normalized.extend(("--settings", ""))
+        else:
+            normalized.append(arg)
+            i += 1
+
+    if settings_obj is None:
+        existing_trusted: list[str] = []
+        settings_obj = {}
+    elif "trustedWorkspaces" in settings_obj:
+        raw_trusted = settings_obj["trustedWorkspaces"]
+        _require(
+            isinstance(raw_trusted, list) and all(isinstance(item, str) for item in raw_trusted),
+            "Expected trustedWorkspaces in --settings to be a list of strings",
+        )
+        existing_trusted = list(raw_trusted)
+    else:
+        existing_trusted = []
+
+    settings_obj["trustedWorkspaces"] = list(dict.fromkeys((*existing_trusted, *trusted_paths)))
+    compact = json.dumps(settings_obj, separators=(",", ":"))
+    if settings_index is not None:
+        normalized[settings_index + 1] = compact
+        return normalized
+    return ["--settings", compact, *normalized]
+
+
+def _build_argv(canonical_root: str, worktree_path: str, emp_id: str, generation: str,
+                abs_agy_bin: str, extra_agy_args: list[str]) -> list[str]:
     plugin_root = Path(__file__).resolve().parents[1]
     employee_doc = plugin_root / "skills" / "secretary" / "references" / "employee.md"
     ctl_script = plugin_root / "scripts" / "secretaryctl.py"
     _require(employee_doc.is_file(), "Missing employee reference document")
     _require(ctl_script.is_file(), "Missing secretaryctl.py")
+    merged_agy_args = _merge_settings_args(worktree_path, extra_agy_args)
     prompt = (
         f"Read {json.dumps(str(employee_doc))} for your employee role instructions, "
-        f"then immediately run `python3 {shlex.quote(str(ctl_script))} mail claim` "
+        f"then immediately run `python3 -B {shlex.quote(str(ctl_script))} mail claim` "
         "to claim your initial task."
     )
     argv = ["/usr/bin/env"]
@@ -192,7 +257,7 @@ def _build_argv(canonical_root: str, emp_id: str, generation: str, abs_agy_bin: 
         f"{layout.ENV_ID}={emp_id}",
         f"{layout.ENV_GENERATION}={generation}",
         abs_agy_bin,
-        *extra_agy_args,
+        *merged_agy_args,
         "-i",
         prompt,
     ))
@@ -257,7 +322,7 @@ def register(
             _retire_in_state(state, replace)
         emp_id, generation = secrets.token_hex(32), secrets.token_hex(16)
         _require(emp_id not in trees, "Duplicate generated employee id")
-        argv = _build_argv(croot, emp_id, generation, abs_agy_bin, extra_agy_args)
+        argv = _build_argv(croot, canonical, emp_id, generation, abs_agy_bin, extra_agy_args)
         _require(_inspect_dir(root, canonical) == (canonical, rel, dev, ino),
                  "Employee directory changed during registration")
         trees[emp_id] = {

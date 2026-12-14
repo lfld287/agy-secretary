@@ -222,12 +222,14 @@ class TestHooks(unittest.TestCase):
         proc.wait()
 
     def test_secretary_lifecycle_compaction_takeover_and_stop(self) -> None:
-        # Missing workbench -> no disk write.
+        # Missing workbench -> no disk write and updated init auto-activation guidance.
         missing = self.base / "missing-desk"
         missing.mkdir()
         rc, out, _ = _run_hook(self._payload("PreInvocation", cwd=str(missing), invocationNum=0, lastUserInput="/secretary"))
         self.assertEqual(rc, 0)
-        self.assertIn("init", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        missing_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("init", missing_msg)
+        self.assertIn("初始化（初始化后将自动激活当前秘书会话）", missing_msg)
         self.assertEqual(list(missing.iterdir()), [])
 
         # Legacy workbench -> read-only protection, no disk write.
@@ -323,6 +325,86 @@ class TestHooks(unittest.TestCase):
         for bad in ("", "{not-json", "[]", "null"):
             rc, out, _ = _run_hook(bad)
             self.assertEqual((rc, out), (0, {}))
+
+    def test_auto_attach_after_init_and_ctl_cmd_and_unknown_subcommand(self) -> None:
+        import hook_dispatcher
+
+        self.assertTrue(hook_dispatcher._ctl_cmd().startswith("python3 -B "))
+        self.assertTrue(hook_dispatcher._ctl_cmd("mail claim").startswith("python3 -B "))
+
+        # Unknown subcommand lists /secretary exit.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-u", invocationNum=0, lastUserInput="/secretary bogus"))
+        self.assertEqual(rc, 0)
+        self.assertIn("/secretary exit", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Unsupported schemaVersion (e.g. v4) reports found 4, expected 3.
+        v4_desk = self.base / "v4-desk"
+        (v4_desk / ".secretary").mkdir(parents=True)
+        cfg = v4_desk / ".secretary" / "workbench.json"
+        cfg.write_text(json.dumps({"schemaVersion": 4, "roots": []}) + "\n", encoding="utf-8")
+        cfg.chmod(0o600)
+        (v4_desk / ".secretary").chmod(0o700)
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-v4", cwd=str(v4_desk), invocationNum=0, lastUserInput="/secretary"))
+        self.assertEqual(rc, 0)
+        self.assertIn("found 4, expected 3", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Auto-attach: session_path does not exist yet, but cwd/.secretary is already activated for sec-auto.
+        session_file = self.art / "scratch" / "secretary_session.json"
+        self.assertFalse(session_file.exists())
+
+        # Before activation, normal PreInvocation in workbench dir stays quiet and does not write session_path.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-auto", invocationNum=0, lastUserInput="hi", stepCount=2))
+        self.assertEqual((rc, out), (0, {}))
+        self.assertFalse(session_file.exists())
+
+        # Simulate secretaryctl.py init auto-activation for sec-auto, plus a pending employee reply.
+        employees.activate_secretary(self.root, "sec-auto")
+        employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), "emp-auto")
+        letters.send(self.root, to="secretary", text="auto-reply", env=self.emp_env, cwd=str(self.wt), conversation_id="emp-auto")
+
+        # Another conversation in the same dir is NOT attached.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="other-cid", invocationNum=0, lastUserInput="hi", stepCount=2))
+        self.assertEqual((rc, out), (0, {}))
+        self.assertFalse(session_file.exists())
+
+        # First PreInvocation for sec-auto auto-attaches, writes session_path, injects <agy-secretary> and wake notice.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-auto", invocationNum=0, lastUserInput="next", stepCount=5))
+        self.assertEqual(rc, 0)
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<agy-secretary>", msg)
+        self.assertIn("python3 -B ", msg)
+        self.assertIn("mail claim", msg)
+        self.assertTrue(session_file.is_file())
+        saved = json.loads(session_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sec-auto"]["workbenchRoot"], self.root)
+        self.assertEqual(saved["sec-auto"]["maxObservedSteps"], 5)
+
+        # Subsequent PreInvocation without compaction or new mail is quiet (no duplicate identity injection).
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-auto", invocationNum=0, lastUserInput="more", stepCount=6))
+        self.assertEqual((rc, out), (0, {}))
+
+    def test_auto_attach_does_not_persist_local_session_when_wake_fails(self) -> None:
+        import hook_dispatcher
+
+        session_file = self.art / "scratch" / "secretary_session.json"
+        self.assertFalse(session_file.exists())
+        employees.activate_secretary(self.root, "sec-retry")
+
+        payload1 = self._payload("PreInvocation", cid="sec-retry", invocationNum=0, lastUserInput="first", stepCount=3)
+        with mock.patch.object(letters, "wake", side_effect=OSError("transient wake failure")):
+            out1 = hook_dispatcher.dispatch_hook(payload1, env={})
+        self.assertEqual(out1, {})
+        self.assertFalse(session_file.exists())
+
+        # Once wake recovers on the next turn, <agy-secretary> is still injected and session_file is persisted.
+        payload2 = self._payload("PreInvocation", cid="sec-retry", invocationNum=0, lastUserInput="second", stepCount=4)
+        out2 = hook_dispatcher.dispatch_hook(payload2, env={})
+        msg2 = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<agy-secretary>", msg2)
+        self.assertTrue(session_file.is_file())
+        saved = json.loads(session_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sec-retry"]["workbenchRoot"], self.root)
+        self.assertEqual(saved["sec-retry"]["maxObservedSteps"], 4)
 
 
 if __name__ == "__main__":

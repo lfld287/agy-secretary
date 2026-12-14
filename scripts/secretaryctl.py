@@ -15,6 +15,7 @@ if _SCRIPT_DIR not in sys.path:
 import desk_ops, employees, layout, letters, notes, watcher, workbench as wb  # noqa: E401
 
 _CID_ENV = "ANTIGRAVITY_CONVERSATION_ID"
+_ROOT_CID_ENV = "ANTIGRAVITY_ROOT_CONVERSATION_ID"
 _NOTE_KINDS = tuple(layout.TOPIC_DIRS.keys())
 
 
@@ -95,7 +96,27 @@ def _resolve_root(wb_arg: str | None, *, allow_employee: bool) -> str:
 
 
 def _cmd_init(a: argparse.Namespace) -> dict[str, Any]:
-    return wb.init(_resolve_root(getattr(a, "workbench", None), allow_employee=False), roots=_flatten(a.root))
+    root = _resolve_root(getattr(a, "workbench", None), allow_employee=False)
+    cid = os.environ.get(_CID_ENV, "")
+    root_cid = os.environ.get(_ROOT_CID_ENV, "")
+    activate_cid: str | None = None
+    if (
+        isinstance(cid, str)
+        and isinstance(root_cid, str)
+        and bool(cid.strip())
+        and cid == cid.strip()
+        and "\0" not in cid
+        and cid == root_cid
+        and not wb.check_env_is_employee()
+        and not any(name.startswith("AGY_SECRETARY_") for name in os.environ)
+    ):
+        try:
+            same_dir = os.path.samefile(os.getcwd(), root)
+        except OSError:
+            same_dir = False
+        if same_dir:
+            activate_cid = cid
+    return wb.init(root, roots=_flatten(a.root), activate_conversation_id=activate_cid)
 
 
 def _cmd_probe(a: argparse.Namespace) -> dict[str, Any]:

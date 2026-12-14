@@ -17,7 +17,7 @@ _CMD_PREFIXES = ("/secretary", "/agy-secretary:secretary")
 def _ctl_cmd(args: str = "") -> str:
     import shlex
     q = shlex.quote(_CTL_PATH)
-    return f"python3 {q} {args}" if args else f"python3 {q}"
+    return f"python3 -B {q} {args}" if args else f"python3 -B {q}"
 
 
 def _inject(message: str) -> dict[str, Any]:
@@ -168,20 +168,22 @@ def _safe_probe(wb: Any, path: str) -> str:
         return "missing"
 
 
-def _resolve_secretary_root(wb: Any, session_path: str | None, conv_id: str, cwd: str | None) -> tuple[str | None, int]:
+def _resolve_secretary_root(
+    wb: Any, session_path: str | None, conv_id: str, cwd: str | None
+) -> tuple[str | None, int, bool]:
     rec = _load_local_session(session_path, conv_id)
     if rec is not None:
-        return rec["workbenchRoot"], rec["maxObservedSteps"]
-    if session_path is None and isinstance(cwd, str) and _safe_probe(wb, cwd) == "ready":
-        return os.path.realpath(cwd), 0
-    return None, 0
+        return rec["workbenchRoot"], rec["maxObservedSteps"], True
+    if isinstance(cwd, str) and _safe_probe(wb, cwd) == "ready":
+        return os.path.realpath(cwd), 0, False
+    return None, 0, False
 
 
 def _handle_secretary_cmd(
     wb: Any, employees: Any, letters: Any, cmd_arg: str,
     payload: dict[str, Any], session_path: str | None, conv_id: str, cwd: str,
 ) -> dict[str, Any]:
-    wb_root, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+    wb_root, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
     target = wb_root or cwd
     if cmd_arg in ("off", "exit"):
         if _safe_probe(wb, target) == "ready":
@@ -201,7 +203,7 @@ def _handle_secretary_cmd(
         return _inject(f"[agy-secretary] 秘书状态：{label}；工作台：{target}；待领员工回信：{pending} 封。")
 
     if cmd_arg not in ("", "on"):
-        return _inject("[agy-secretary] 仅支持 `/secretary`、`/secretary on`、`/secretary status`、`/secretary off`。")
+        return _inject("[agy-secretary] 仅支持 `/secretary`、`/secretary on`、`/secretary status`、`/secretary off`、`/secretary exit`。")
     if not os.path.isabs(cwd):
         return _inject("[agy-secretary] 当前目录无效，无法进入秘书模式。")
     try:
@@ -209,7 +211,7 @@ def _handle_secretary_cmd(
     except ValueError as exc:
         return _inject(f"[agy-secretary] 无法读取当前目录工作台：{exc}")
     if status == "missing":
-        return _inject(f"[agy-secretary] 当前目录尚未初始化工作台，未写入任何文件。请先在专用空目录运行 `{_ctl_cmd('init')}` 初始化后再进入。")
+        return _inject(f"[agy-secretary] 当前目录尚未初始化工作台，未写入任何文件。请先在专用空目录运行 `{_ctl_cmd('init')}` 初始化（初始化后将自动激活当前秘书会话）。")
     if status == "legacy":
         return _inject(f"[agy-secretary] 检测到旧版工作台（只读保护，未作任何修改）。请新建独立空目录并运行 `{_ctl_cmd('init')}` 创建 v3 工作台。")
 
@@ -234,7 +236,7 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
     if cmd_arg is not None:
         return _handle_secretary_cmd(wb, employees, letters, cmd_arg, payload, session_path, conv_id, cwd)
 
-    wb_root, prev_max = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+    wb_root, prev_max, from_local = _resolve_secretary_root(wb, session_path, conv_id, cwd)
     if not wb_root:
         return {}
     try:
@@ -244,14 +246,17 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
                 _update_local_session(session_path, conv_id, None)
                 return {}
             steps = _step_count(payload)
-            compacted = steps is not None and steps < prev_max
-            if steps is not None and (compacted or steps > prev_max):
-                _update_local_session(session_path, conv_id, {"workbenchRoot": wb_root, "maxObservedSteps": steps})
-            parts = [_identity_block(wb_root)] if compacted else []
+            compacted = from_local and steps is not None and steps < prev_max
+            newly_attached = session_path is not None and not from_local
+            parts = [_identity_block(wb_root)] if (compacted or newly_attached) else []
             wake_res = letters.wake(wb_root, cwd=cwd or wb_root, conversation_id=conv_id)
             if wake_res.get("wake"):
                 n = int(wake_res.get("count", 1))
                 parts.append(f"[agy-secretary] 秘书信箱有 {n} 封员工新回信，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
+            if newly_attached:
+                _update_local_session(session_path, conv_id, {"workbenchRoot": wb_root, "maxObservedSteps": steps or 0})
+            elif steps is not None and (compacted or steps > prev_max):
+                _update_local_session(session_path, conv_id, {"workbenchRoot": wb_root, "maxObservedSteps": steps})
             return _inject("\n\n".join(parts)) if parts else {}
 
         if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and _not_continuing(payload):
@@ -282,10 +287,8 @@ def dispatch_hook(payload: dict[str, Any], env: dict[str, str] | None = None) ->
     cmd_arg = _parse_secretary_cmd(payload)
     session_path = _session_file_path(payload)
     if cmd_arg is None:
-        if session_path is not None:
-            if not os.path.isfile(session_path):
-                return {}
-        else:
+        has_session_file = session_path is not None and os.path.isfile(session_path)
+        if not has_session_file:
             cwd = payload.get("cwd")
             if not isinstance(cwd, str) or not os.path.isdir(os.path.join(cwd, ".secretary")):
                 return {}

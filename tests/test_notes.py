@@ -54,8 +54,13 @@ class TestNotes(unittest.TestCase):
         alias = self.base / "alias"
         alias.symlink_to(self.desk)
         os.chdir(self.root)
+        # require_secretary accepts symlink pointing to the same directory (e.g. /var vs /private/var),
+        # while workbench._directory still blocks user-controlled symlink paths during I/O.
+        notes.require_secretary(str(alias))
         with self.assertRaises(ValueError):
             notes.read(str(alias), "project")
+        with self.assertRaises(ValueError):
+            notes.require_secretary(str(self.base / "nonexistent"))
 
     def test_optimistic_lock_lifecycle_and_view_refresh(self):
         ledger = self.desk / ".secretary" / "state" / "ledger.json"
