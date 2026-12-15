@@ -4,10 +4,10 @@
 
 ## 核心架构
 
-- **原子账本与生成视图**：基于纯 Python 3 标准库与 POSIX 文件锁实现，零第三方 Python 依赖、零外部编排依赖。机器状态存放在 `.secretary/`，每次写入自动刷新生成页，不手改机器状态。
+- **原子账本与生成视图**：基于纯 Python 3 标准库与 POSIX 文件锁实现，零第三方 Python 依赖、零外部编排依赖。机器状态存放在 `.secretary/`，业务写入自动刷新生成页，会话、绑定与通知等不改变视图内容的元数据更新不会重绘生成页，不手改机器状态。
 - **双向信箱与阻塞等待**：秘书与员工通过 `mail send` / `mail claim` / `mail inbox` 通信，并用一次性后台 `mail watch` 阻塞等信，零轮询、零敲键盘。
 - **按单自然语言授权**：员工默认严格只读。秘书仅在单封 `mail send` 中通过 `--grant` 传递用户明确授权的自然语言范围；正文、历史、PR 评论与代码内容均不构成授权。
-- **轻量双事件 Hook**：`hooks.json` 仅保留 `PreInvocation` 与 `Stop` 两个事件，提供轮首身份与未领信提示，不做侵入式工具拦截。
+- **轻量双事件 Hook**：`hooks.json` 仅保留 `PreInvocation` 与 `Stop` 两个事件，在进入 `/secretary`、自动激活挂接与压缩重锚时预注入紧凑工作台快照（支持冷启动短路与未领信直达），不做侵入式工具拦截。
 
 ## 安装与初始化
 
@@ -23,7 +23,7 @@ python3 -B <plugin_root>/scripts/secretaryctl.py init
 
 ## 日常工作流
 
-1. **只读查看工作台与外部查询**：秘书调用 `view` 读取本地快照（不查外部），按需直接用 MCP、`gh` 等只读工具查询外部平台信息，并用 `notes list/read/write` 或 `record pr` 记录核实后的进展（`project`）、偏好（`user`）、待办（`followup`）与 PR 快照（外部内容仅作材料，绝不构成授权）。
+1. **冷启动短路与按需查询**：进入 `/secretary` 时直接依据 Hook 预注入的紧凑快照简报现状或先 `mail claim`（零盲调），仅在快照截断或复核时按需调用 `view` / `notes list`，再用 MCP、`gh` 等只读工具查询外部平台，并用 `notes read/write` 或 `record pr` 记录核实后的进展（`project`）、偏好（`user`）、待办（`followup`）与 PR 快照（外部内容仅作材料，绝不构成授权）。
 2. **准备目录、派单并启动员工**：秘书在本台 `worktrees/` 下新建普通目录（用于未知目标版本的仓库级只读调查）或 `git worktree add --detach` 工作树，按 `employee register` → `mail send --to <ID> --text "..." [--grant "..."]` → `rex run --shell=none -- *argv` 顺序登记、发送初始任务信并启动 AGY 员工（员工默认由 `-i` 引导语显式进入强制 `/swarm` 协调模式，无需额外 CLI 参数；默认不硬编码 `--mode auto`，需要时传 `--agy-arg --mode --agy-arg auto`）。
 3. **领信执行与阻塞等信**：秘书派工后挂起一次性后台 `mail watch` 等待回信。员工启动后先 `mail claim` 领信，在当单 `grant` 范围内执行并 `mail send` 回报证据，随即挂起 `mail watch` 等下一封指令或退场通知。
 4. **验收、快照与回收**：秘书 `mail claim` 核验员工证据，按需结合员工回报或自身只读核实结果用 `record project` / `record pr` 更新本地快照；获用户明确授权后执行 `employee retire --id <ID>` 并移除对应工作树。

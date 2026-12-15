@@ -47,10 +47,10 @@ class TestDeskOps(unittest.TestCase):
             s["trees"][TID_IDLE] = dict(id=TID_IDLE, status="registered", generation=GEN)
             s["trees"][TID_OLD] = dict(id=TID_OLD, status="retired", generation=GEN)
             s["messages"].update(
-                m1=dict(to=TID_LIVE, sender="secretary", generation=GEN, text="secret-letter-body", createdAt=10, claimedAt=None),
-                m2=dict(to="secretary", sender=TID_LIVE, generation=GEN, text="secret-reply", createdAt=12, claimedAt=None),
-                m3=dict(to=TID_OLD, sender="secretary", generation=GEN, text="old", createdAt=5, returnedAt=6),
-                m4=dict(to="secretary", sender=TID_OLD, generation=GEN, text="final-report", createdAt=7, claimedAt=None),
+                m1=dict(id="m1", seq=1, to=TID_LIVE, sender="secretary", generation=GEN, text="secret-letter-body", createdAt=10, claimedAt=None),
+                m2=dict(id="m2", seq=2, to="secretary", sender=TID_LIVE, generation=GEN, text="secret-reply", createdAt=12, claimedAt=None),
+                m3=dict(id="m3", seq=3, to=TID_OLD, sender="secretary", generation=GEN, text="old", createdAt=5, returnedAt=6),
+                m4=dict(id="m4", seq=4, to="secretary", sender=TID_OLD, generation=GEN, text="final-report", createdAt=7, claimedAt=None),
             )
 
         wb.mutate(self.root, seed)

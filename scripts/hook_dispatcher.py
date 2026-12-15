@@ -110,9 +110,49 @@ def _update_local_session(session_path: str | None, conv_id: str, entry: dict[st
         pass
 
 
+def _safe_display_path(value: str) -> str:
+    import re
+
+    out = re.sub(
+        r"\[/?AGY_SECRETARY_BOOTSTRAP\]|</?agy-secretary(?:-skill)?>",
+        lambda m: f"{m.group(0)[:-1]}:escaped{m.group(0)[-1]}",
+        value,
+        flags=re.IGNORECASE,
+    )
+    escaped: list[str] = []
+    for ch in out:
+        code = ord(ch)
+        if ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\r":
+            escaped.append("\\r")
+        elif ch == "\t":
+            escaped.append("\\t")
+        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            escaped.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029):
+            escaped.append(f"\\u{code:04x}")
+        else:
+            escaped.append(ch)
+    return "".join(escaped)
+
+
+def _format_workbench_error(exc: ValueError) -> str:
+    import re
+
+    match = re.fullmatch(
+        r"(?:Unsupported (?:workbench|ledger)\.json schema version|Invalid ledger version): found (\d+), expected (\d+)",
+        str(exc),
+    )
+    if match:
+        return f"[agy-secretary] 工作台版本不兼容（found {match.group(1)}, expected {match.group(2)}），已拒绝加载。"
+    return "[agy-secretary] 工作台配置或账本不合法，已拒绝加载。"
+
+
 def _identity_block(wb_root: str) -> str:
+    safe_root = _safe_display_path(wb_root)
     return (
-        f"<agy-secretary>\n你当前处于私人秘书模式（工作台：{wb_root}）。\n"
+        f"<agy-secretary>\n你当前处于私人秘书模式（工作台：{safe_root}）。\n"
         f"请遵循技能文档 {_SKILL_PATH}，并通过 `{_ctl_cmd()}` 操作工作台与员工信箱。\n</agy-secretary>"
     )
 
@@ -122,6 +162,13 @@ def _load_modules() -> tuple[Any, Any, Any]:
         sys.path.insert(0, _SCRIPT_DIR)
     import employees, letters, workbench as wb  # noqa: E401
     return wb, employees, letters
+
+
+def _load_bootstrap() -> Any:
+    if _SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPT_DIR)
+    import bootstrap  # noqa: E401
+    return bootstrap
 
 
 def _handle_employee(event: str, payload: dict[str, Any], env: dict[str, str]) -> dict[str, Any]:
@@ -168,6 +215,16 @@ def _safe_probe(wb: Any, path: str) -> str:
         return "missing"
 
 
+def _safe_inspect_status(wb: Any, path: str) -> tuple[str, dict[str, Any] | None]:
+    if not os.path.isabs(path):
+        return "missing", None
+    try:
+        with wb.inspect_desk(path) as (status, _, _, state):
+            return status, state
+    except ValueError:
+        return "missing", None
+
+
 def _resolve_secretary_root(
     wb: Any, session_path: str | None, conv_id: str, cwd: str | None
 ) -> tuple[str | None, int, bool]:
@@ -183,49 +240,48 @@ def _handle_secretary_cmd(
     wb: Any, employees: Any, letters: Any, cmd_arg: str,
     payload: dict[str, Any], session_path: str | None, conv_id: str, cwd: str,
 ) -> dict[str, Any]:
-    wb_root, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
-    target = wb_root or cwd
+    if cmd_arg not in ("", "on", "off", "exit", "status"):
+        return _inject("[agy-secretary] 仅支持 `/secretary`、`/secretary on`、`/secretary status`、`/secretary off`、`/secretary exit`。")
+
     if cmd_arg in ("off", "exit"):
+        wb_root, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+        target = wb_root or cwd
         if _safe_probe(wb, target) == "ready":
             employees.deactivate_secretary(target, conv_id)
         _update_local_session(session_path, conv_id, None)
         return _inject("已退出秘书模式。此前的秘书身份与规则均已作废失效，后续按普通对话处理。")
 
     if cmd_arg == "status":
-        status = _safe_probe(wb, target)
-        if status != "ready":
+        wb_root, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+        target = wb_root or cwd
+        status, state = _safe_inspect_status(wb, target)
+        if status != "ready" or state is None:
             return _inject(f"[agy-secretary] 当前未激活秘书模式（工作台状态：{status}）。")
-        state = wb.load(target)
         session = state.get("secretarySession")
         active = session is not None and session.get("conversationId") == conv_id
         pending = len(letters.pending_messages(state, "secretary"))
         label = "活跃（本会话）" if active else ("已被其他会话接管" if session else "未激活")
-        return _inject(f"[agy-secretary] 秘书状态：{label}；工作台：{target}；待领员工回信：{pending} 封。")
+        return _inject(f"[agy-secretary] 秘书状态：{label}；工作台：{_safe_display_path(target)}；待领员工回信：{pending} 封。")
 
-    if cmd_arg not in ("", "on"):
-        return _inject("[agy-secretary] 仅支持 `/secretary`、`/secretary on`、`/secretary status`、`/secretary off`、`/secretary exit`。")
     if not os.path.isabs(cwd):
         return _inject("[agy-secretary] 当前目录无效，无法进入秘书模式。")
+    bootstrap = _load_bootstrap()
     try:
-        status = wb.probe(cwd)
+        res = bootstrap.enter_secretary_and_snapshot(cwd, conv_id)
     except ValueError as exc:
-        return _inject(f"[agy-secretary] 无法读取当前目录工作台：{exc}")
+        return _inject(_format_workbench_error(exc))
+    status = res["status"]
     if status == "missing":
         return _inject(f"[agy-secretary] 当前目录尚未初始化工作台，未写入任何文件。请先在专用空目录运行 `{_ctl_cmd('init')}` 初始化（初始化后将自动激活当前秘书会话）。")
     if status == "legacy":
         return _inject(f"[agy-secretary] 检测到旧版工作台（只读保护，未作任何修改）。请新建独立空目录并运行 `{_ctl_cmd('init')}` 创建 v3 工作台。")
 
-    employees.activate_secretary(cwd, conv_id)
-    wb_root = os.path.realpath(cwd)
+    wb_root = res["workbenchRoot"]
     _update_local_session(session_path, conv_id, {"workbenchRoot": wb_root, "maxObservedSteps": _step_count(payload) or 0})
-    parts = [_identity_block(wb_root)]
-    try:
-        letters.wake(wb_root, cwd=cwd, conversation_id=conv_id)
-        pending = len(letters.pending_messages(wb.load(wb_root), "secretary"))
-        if pending > 0:
-            parts.append(f"[agy-secretary] 秘书信箱有 {pending} 封员工新回信，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
-    except (OSError, PermissionError, ValueError):
-        pass
+    parts = [_identity_block(wb_root), res["snapshot"]]
+    pending = int(res.get("pending", 0))
+    if pending > 0:
+        parts.append(f"[agy-secretary] 秘书信箱有 {pending} 封员工新回信，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
     return _inject("\n\n".join(parts))
 
 
@@ -241,14 +297,31 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
         return {}
     try:
         if event == "PreInvocation":
-            session = employees.current_secretary_session(wb_root)
-            if session is None or session.get("conversationId") != conv_id:
-                _update_local_session(session_path, conv_id, None)
-                return {}
             steps = _step_count(payload)
             compacted = from_local and steps is not None and steps < prev_max
             newly_attached = session_path is not None and not from_local
-            parts = [_identity_block(wb_root)] if (compacted or newly_attached) else []
+            need_bootstrap = compacted or newly_attached
+            parts: list[str] = []
+            with wb.inspect_desk(wb_root) as (status, desk_fd, cfg, state):
+                session = state.get("secretarySession") if status == "ready" and state is not None else None
+                if session is None or session.get("conversationId") != conv_id:
+                    _update_local_session(session_path, conv_id, None)
+                    return {}
+                if need_bootstrap:
+                    assert cfg is not None
+                    bootstrap = _load_bootstrap()
+                    trigger = "compacted" if compacted else "newly_attached"
+                    pending = len(letters.pending_messages(state, "secretary"))
+                    parts.append(_identity_block(wb_root))
+                    parts.append(
+                        bootstrap.build_snapshot(
+                            desk_fd, wb_root, cfg, state, trigger=trigger, pending_secretary=pending
+                        )
+                    )
+                    if compacted:
+                        skill_block = bootstrap.render_skill_block(_PLUGIN_ROOT)
+                        if skill_block:
+                            parts.append(skill_block)
             wake_res = letters.wake(wb_root, cwd=cwd or wb_root, conversation_id=conv_id)
             if wake_res.get("wake"):
                 n = int(wake_res.get("count", 1))
@@ -297,13 +370,27 @@ def dispatch_hook(payload: dict[str, Any], env: dict[str, str] | None = None) ->
 
 def main() -> int:
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.buffer.read().decode("utf-8") if hasattr(sys.stdin, "buffer") else sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         result = dispatch_hook(payload) if isinstance(payload, dict) else {}
     except Exception:  # noqa: BLE001
         result = {}
-    sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(result, ensure_ascii=True, separators=(",", ":")) + "\n"
+    try:
+        if hasattr(sys.stdout, "buffer"):
+            sys.stdout.buffer.write(line.encode("ascii"))
+            sys.stdout.buffer.flush()
+        else:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    except OSError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+            os.close(devnull)
+        except OSError:
+            pass
+        return 0
     return 0
 
 

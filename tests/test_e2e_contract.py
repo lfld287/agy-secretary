@@ -102,7 +102,15 @@ class TestE2EContract(unittest.TestCase):
             "hookEventName": "PreInvocation", "conversationId": sec_cid, "rootConversationId": sec_cid,
             "cwd": self.root, "artifactDirectoryPath": str(self.art), "invocationNum": 0, "lastUserInput": "/secretary",
         })
-        self.assertIn("<agy-secretary>", hook_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        hook_msg = hook_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<agy-secretary>", hook_msg)
+        self.assertIn("[AGY_SECRETARY_BOOTSTRAP]", hook_msg)
+        self.assertIn("[/AGY_SECRETARY_BOOTSTRAP]", hook_msg)
+        # Snapshot fenced body stays within the 8192-char budget; empty/small desk JSON <= 10KB.
+        fence_parts = hook_msg.split("~~~~\n")
+        self.assertGreaterEqual(len(fence_parts), 3)
+        self.assertLessEqual(len(fence_parts[1]), 8192)
+        self.assertLessEqual(len(json.dumps(hook_out, ensure_ascii=True).encode("ascii")), 10240)
         sec_session = employees.current_secretary_session(self.root)
         assert sec_session is not None
         sec_gen = sec_session["generation"]
@@ -207,6 +215,40 @@ class TestE2EContract(unittest.TestCase):
         self.assertIn("org/repo#7", (self.desk / "DASHBOARD.md").read_text(encoding="utf-8"))
         self.assertIn(emp_id, (self.desk / "EMPLOYEES.md").read_text(encoding="utf-8"))
 
+        # 8b. Multilingual loaded desk stays strictly within 8192-char snapshot body budget.
+        for i in range(10):
+            self.assertEqual(
+                self._ctl(
+                    "notes", "write", "--kind", "followup", "--topic", f"中文待办-{i:02d}-{'甲' * 40}",
+                    "--expected-revision", "0", "--text", "多语言摘要测试内容" * 20, env=sec_env,
+                )[0],
+                0,
+            )
+            self.assertEqual(
+                self._ctl(
+                    "notes", "write", "--kind", "user", "--topic", f"中文偏好-{i:02d}-{'乙' * 40}",
+                    "--expected-revision", "0", "--text", "长期偏好记录内容" * 20, env=sec_env,
+                )[0],
+                0,
+            )
+            self.assertEqual(
+                self._ctl(
+                    "notes", "write", "--kind", "project", "--topic", f"中文项目-{i:02d}-{'丙' * 40}",
+                    "--expected-revision", "0", "--text", "项目进展核验记录" * 20, env=sec_env,
+                )[0],
+                0,
+            )
+        loaded_out = self._hook({
+            "hookEventName": "PreInvocation", "conversationId": sec_cid, "rootConversationId": sec_cid,
+            "cwd": self.root, "artifactDirectoryPath": str(self.art), "invocationNum": 0, "lastUserInput": "/secretary",
+        })
+        loaded_msg = loaded_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        loaded_fence = loaded_msg.split("~~~~\n")
+        self.assertGreaterEqual(len(loaded_fence), 3)
+        self.assertLessEqual(len(loaded_fence[1]), 8192)
+        self.assertEqual(loaded_msg.count("[AGY_SECRETARY_BOOTSTRAP]"), 1)
+        self.assertEqual(loaded_msg.count("[/AGY_SECRETARY_BOOTSTRAP]"), 1)
+
         # 9. employee retire wakes employee watcher with endpoint_retired.
         self.assertEqual(self._ctl("employee", "retire", "--id", emp_id)[0], 0)
         ew_out, ew_err = emp_watch.communicate(timeout=5)
@@ -227,6 +269,26 @@ class TestE2EContract(unittest.TestCase):
         self.assertNotIn("PreToolUse", hooks["agy-secretary-guard"])
 
         self.assertEqual(len(list((PACKAGE / "skills").rglob("SKILL.md"))), 1)
+        skill_doc = (PACKAGE / "skills" / "secretary" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("disable-model-invocation: true", skill_doc)
+        self.assertNotIn("[/AGY_SECRETARY_BOOTSTRAP]", skill_doc)
+        self.assertIn('ctl() { python3 -B "<plugin_root>/scripts/secretaryctl.py" "$@"; }', skill_doc)
+        self.assertLessEqual(len(skill_doc.splitlines()), 80)
+        self.assertLess(len(skill_doc.encode("utf-8")), 7168)
+
+        # Verify ctl() works under zsh/sh when plugin_root and workbench paths contain spaces.
+        spaced_plugin = self.base / "plugin with spaces"
+        spaced_plugin.symlink_to(PACKAGE)
+        spaced_desk = self.base / "desk with spaces"
+        spaced_desk.mkdir()
+        shell_bin = shutil.which("zsh") or "/bin/sh"
+        cmd = (
+            f'ctl() {{ "{sys.executable}" -B "{spaced_plugin}/scripts/secretaryctl.py" "$@"; }}; '
+            f'ctl probe --workbench "{spaced_desk}"'
+        )
+        ctl_proc = subprocess.run([shell_bin, "-c", cmd], capture_output=True, text=True, timeout=10)
+        self.assertEqual(ctl_proc.returncode, 0, ctl_proc.stderr)
+        self.assertEqual(json.loads(ctl_proc.stdout), {"ok": True, "data": {"status": "missing"}})
         emp_doc = (PACKAGE / "skills" / "secretary" / "references" / "employee.md").read_text(encoding="utf-8")
         self.assertFalse(emp_doc.lstrip().startswith("---"))
         for marker in ("/swarm", "native_swarm/SKILL.md", "swarm-addon.md", "Swarm Coordinator", ".secretary/"):

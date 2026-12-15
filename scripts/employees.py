@@ -34,14 +34,14 @@ class _Denied(Exception):
     """Carry PermissionError past workbench._directory's `except OSError` handler."""
 
 
-def _mutate(root: str, fn: Any) -> Any:
+def _mutate(root: str, fn: Any, *, publish: bool = True) -> Any:
     def wrapped(state: dict[str, Any]) -> Any:
         try:
             return fn(state)
         except PermissionError as exc:
             raise _Denied(exc) from None
     try:
-        return wb.mutate(root, wrapped)
+        return wb.mutate(root, wrapped, publish=publish)
     except _Denied as exc:
         raise exc.args[0] from None
 
@@ -114,27 +114,29 @@ def check_location(root: str, tree: Any) -> None:
     _require(tree.get("dev") == dev and tree.get("ino") == ino, "Employee directory replaced")
 
 
+def apply_activate_secretary(state: dict[str, Any], conversation_id: str) -> dict[str, Any]:
+    """Bind the single active secretary session in-place, rotating generation on takeover."""
+    _require(_nonempty(conversation_id), "Expected a non-empty conversation_id")
+    current = state["secretarySession"]
+    if current is not None and current["conversationId"] == conversation_id:
+        return dict(current)
+    prev_gen = current["generation"] if current is not None else None
+    generation = secrets.token_hex(16)
+    while generation == prev_gen:
+        generation = secrets.token_hex(16)
+    session = {
+        "conversationId": conversation_id,
+        "generation": generation,
+        "activatedAt": time.time(),
+    }
+    state["secretarySession"] = session
+    return dict(session)
+
+
 def activate_secretary(root: str, conversation_id: str) -> dict[str, Any]:
     """Bind the single active secretary session, rotating generation on takeover."""
     _require(_nonempty(conversation_id), "Expected a non-empty conversation_id")
-
-    def activate(state: dict[str, Any]) -> dict[str, Any]:
-        current = state["secretarySession"]
-        if current is not None and current["conversationId"] == conversation_id:
-            return dict(current)
-        prev_gen = current["generation"] if current is not None else None
-        generation = secrets.token_hex(16)
-        while generation == prev_gen:
-            generation = secrets.token_hex(16)
-        session = {
-            "conversationId": conversation_id,
-            "generation": generation,
-            "activatedAt": time.time(),
-        }
-        state["secretarySession"] = session
-        return dict(session)
-
-    return wb.mutate(root, activate)
+    return wb.mutate(root, lambda state: apply_activate_secretary(state, conversation_id), publish=False)
 
 
 def deactivate_secretary(root: str, conversation_id: str | None = None) -> dict[str, Any]:
@@ -151,7 +153,7 @@ def deactivate_secretary(root: str, conversation_id: str | None = None) -> dict[
         state["secretarySession"] = None
         return {"deactivated": True, "conversationId": current["conversationId"]}
 
-    return wb.mutate(root, deactivate)
+    return wb.mutate(root, deactivate, publish=False)
 
 
 def current_secretary_session(root: str) -> dict[str, Any] | None:
@@ -360,6 +362,31 @@ def retire(root: str, emp_id: str) -> dict[str, Any]:
     return wb.mutate(root, lambda state: (wb.check_secretary_session(state), _retire_in_state(state, emp_id))[1])
 
 
+def _check_bind_target(
+    root: str,
+    state: dict[str, Any],
+    emp_id: str,
+    generation: str,
+    cwd: str,
+    conversation_id: str,
+) -> tuple[dict[str, Any], str | None]:
+    tree = state["trees"].get(emp_id)
+    _require(registered(tree) and tree.get("id") == emp_id and tree.get("generation") == generation,
+             "Unknown employee or generation mismatch", PermissionError)
+    try:
+        check_location(root, tree)
+        same = os.path.samefile(cwd, tree["path"])
+        info = os.stat(cwd)
+    except (OSError, ValueError) as exc:
+        raise PermissionError("Cannot verify employee directory") from exc
+    _require(same and info.st_dev == tree.get("dev") and info.st_ino == tree.get("ino"),
+             "Employee cwd does not match registered directory", PermissionError)
+    existing = tree.get("coordinatorConversationId")
+    if existing is not None and existing != conversation_id:
+        raise PermissionError("Employee coordinator conversation is already bound to another session")
+    return tree, existing
+
+
 def bind_coordinator(
     root: str,
     emp_id: str,
@@ -373,24 +400,22 @@ def bind_coordinator(
     _require(_nonempty(cwd) and os.path.isabs(cwd), "Expected an absolute cwd")
     _require(_nonempty(conversation_id), "Expected a non-empty conversation_id")
 
+    try:
+        with wb.documents(root) as (_, _, state):
+            try:
+                _, existing = _check_bind_target(root, state, emp_id, generation, cwd, conversation_id)
+            except PermissionError as exc:
+                raise _Denied(exc) from None
+            if existing == conversation_id:
+                return {"id": emp_id, "conversationId": conversation_id, "bound": False}
+    except _Denied as exc:
+        raise exc.args[0] from None
+
     def bind(state: dict[str, Any]) -> dict[str, Any]:
-        tree = state["trees"].get(emp_id)
-        _require(registered(tree) and tree.get("id") == emp_id and tree.get("generation") == generation,
-                 "Unknown employee or generation mismatch", PermissionError)
-        try:
-            check_location(root, tree)
-            same = os.path.samefile(cwd, tree["path"])
-            info = os.stat(cwd)
-        except (OSError, ValueError) as exc:
-            raise PermissionError("Cannot verify employee directory") from exc
-        _require(same and info.st_dev == tree.get("dev") and info.st_ino == tree.get("ino"),
-                 "Employee cwd does not match registered directory", PermissionError)
-        existing = tree.get("coordinatorConversationId")
+        tree, existing = _check_bind_target(root, state, emp_id, generation, cwd, conversation_id)
         if existing is None:
             tree["coordinatorConversationId"] = conversation_id
             return {"id": emp_id, "conversationId": conversation_id, "bound": True}
-        if existing == conversation_id:
-            return {"id": emp_id, "conversationId": conversation_id, "bound": False}
-        raise PermissionError("Employee coordinator conversation is already bound to another session")
+        return {"id": emp_id, "conversationId": conversation_id, "bound": False}
 
-    return _mutate(root, bind)
+    return _mutate(root, bind, publish=False)

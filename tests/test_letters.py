@@ -260,6 +260,67 @@ class TestLetters(unittest.TestCase):
         self.assertEqual(len(winners), 1)
         self.assertEqual([m["text"] for m in winners[0]], ["job-0", "job-1", "job-2"])
 
+    def test_wake_skips_publish_views_and_lock_ex_when_idle(self):
+        # Pure helper marks only unnotified secretary messages.
+        state = wb.load(self.root)
+        self.assertEqual(letters.mark_unnotified_secretary(state), {"wake": False, "count": 0})
+
+        with mock.patch.object(wb, "publish_views", wraps=wb.publish_views) as pub:
+            self.assertEqual(letters.wake(self.root, env=self.sec_env, cwd=self.root), {"wake": False, "count": 0})
+            letters.send(self.root, text="report", env=self.emp_env, cwd=str(self.wt))
+            pub.reset_mock()
+            self.assertEqual(letters.wake(self.root, env=self.sec_env, cwd=self.root), {"wake": True, "count": 1})
+            self.assertEqual(pub.call_count, 0)
+
+        # Hold LOCK_SH in another process; idle wake must complete without requesting LOCK_EX.
+        holder = (
+            "import fcntl, os, select, sys; fd = os.open(sys.argv[1], os.O_RDONLY); "
+            "fcntl.flock(fd, fcntl.LOCK_SH); sys.stdout.write('locked\\n'); sys.stdout.flush(); "
+            "select.select([sys.stdin], [], [], 5.0)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder, self.root],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "locked")
+            with mock.patch.object(wb, "mutate", wraps=wb.mutate) as mut:
+                self.assertEqual(letters.wake(self.root, env=self.sec_env, cwd=self.root), {"wake": False, "count": 0})
+                self.assertEqual(mut.call_count, 0)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+
+    def test_multiprocess_concurrent_wake_single_winner(self):
+        letters.send(self.root, text="r1", env=self.emp_env, cwd=str(self.wt))
+        letters.send(self.root, text="r2", env=self.emp_env, cwd=str(self.wt))
+
+        worker_code = (
+            "import json, sys; "
+            f"sys.path.insert(0, {json.dumps(str(PACKAGE / 'scripts'))}); "
+            "import letters; "
+            f"res = letters.wake({json.dumps(self.root)}, cwd={json.dumps(self.root)}); "
+            "print(json.dumps(res))"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-B", "-c", worker_code],
+                env=dict(os.environ, **self.sec_env),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(6)
+        ]
+        results = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, err)
+            results.append(json.loads(out))
+
+        winners = [r for r in results if r["wake"]]
+        self.assertEqual(winners, [{"wake": True, "count": 2}])
+        self.assertEqual(results.count({"wake": False, "count": 0}), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

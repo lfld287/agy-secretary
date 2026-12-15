@@ -25,14 +25,14 @@ class _Denied(Exception):
     """Carry PermissionError past workbench._directory's `except OSError` handler."""
 
 
-def _mutate(root: str, fn: Any) -> Any:
+def _mutate(root: str, fn: Any, *, publish: bool = True) -> Any:
     def wrapped(state: dict[str, Any]) -> Any:
         try:
             return fn(state)
         except PermissionError as exc:
             raise _Denied(exc) from None
     try:
-        return wb.mutate(root, wrapped)
+        return wb.mutate(root, wrapped, publish=publish)
     except _Denied as exc:
         raise exc.args[0] from None
 
@@ -326,6 +326,26 @@ def _authorize_mailbox(
     return caller["id"], tree["generation"], True
 
 
+def _mark_unnotified(
+    state: dict[str, Any],
+    target_actor: str,
+    *,
+    generation: str | None = None,
+) -> dict[str, Any]:
+    fresh = [m for m in pending_messages(state, target_actor, generation=generation) if m.get("notifiedAt") is None]
+    if not fresh:
+        return {"wake": False, "count": 0}
+    now = time.time()
+    for msg in fresh:
+        msg["notifiedAt"] = now
+    return {"wake": True, "count": len(fresh)}
+
+
+def mark_unnotified_secretary(state: dict[str, Any]) -> dict[str, Any]:
+    """Mark all unnotified deliverable messages to secretary as notified."""
+    return _mark_unnotified(state, _SECRETARY)
+
+
 def wake(
     root: str,
     *,
@@ -338,17 +358,22 @@ def wake(
     caller = detect_caller_env(env)
     cid = _resolve_cid(env, conversation_id)
 
+    try:
+        with wb.documents(root) as (_, _, state):
+            try:
+                target_actor, gen, _ = _authorize_mailbox(root, state, caller, cwd=cwd, cid=cid, actor=actor)
+            except PermissionError as exc:
+                raise _Denied(exc) from None
+            if not any(m.get("notifiedAt") is None for m in pending_messages(state, target_actor, generation=gen)):
+                return {"wake": False, "count": 0}
+    except _Denied as exc:
+        raise exc.args[0] from None
+
     def mark(state: dict[str, Any]) -> dict[str, Any]:
         target_actor, gen, _ = _authorize_mailbox(root, state, caller, cwd=cwd, cid=cid, actor=actor)
-        fresh = [m for m in pending_messages(state, target_actor, generation=gen) if m.get("notifiedAt") is None]
-        if not fresh:
-            return {"wake": False, "count": 0}
-        now = time.time()
-        for msg in fresh:
-            msg["notifiedAt"] = now
-        return {"wake": True, "count": len(fresh)}
+        return _mark_unnotified(state, target_actor, generation=gen)
 
-    return _mutate(root, mark)
+    return _mutate(root, mark, publish=False)
 
 
 def claim(

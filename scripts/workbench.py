@@ -1,7 +1,7 @@
 """Private secretary workbench storage (v3). Only explicit init can create a ledger."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 import fcntl
 import json
@@ -238,6 +238,31 @@ def _read(parent: int, name: str) -> tuple[dict, bytes]:
     return data, encoded
 
 
+def _validate_messages(messages: dict) -> None:
+    for key, msg in messages.items():
+        for req_str in ("id", "sender", "to", "generation", "text"):
+            val = msg.get(req_str)
+            if not isinstance(val, str) or not val.strip() or "\0" in val:
+                raise ValueError(f"Invalid ledger message field: {req_str}")
+        if msg["id"] != key:
+            raise ValueError("Invalid ledger message: key does not match id")
+        seq = msg.get("seq")
+        if type(seq) is not int or seq < 1:
+            raise ValueError("Invalid ledger message field: seq")
+        if type(msg.get("createdAt")) not in (int, float):
+            raise ValueError("Invalid ledger message field: createdAt")
+        for opt_nullable_str in ("grant", "idempotencyKey"):
+            if opt_nullable_str in msg:
+                val = msg[opt_nullable_str]
+                if val is not None and (not isinstance(val, str) or "\0" in val):
+                    raise ValueError(f"Invalid ledger message field: {opt_nullable_str}")
+        for ts_field in ("notifiedAt", "claimedAt", "returnedAt"):
+            if ts_field in msg:
+                val = msg[ts_field]
+                if val is not None and type(val) not in (int, float):
+                    raise ValueError(f"Invalid ledger message field: {ts_field}")
+
+
 def _validate_ledger(state: dict) -> None:
     if type(state.get("schemaVersion")) is not int or state["schemaVersion"] != SCHEMA_VERSION:
         raise ValueError(f"Invalid ledger version: found {state.get('schemaVersion')!r}, expected {SCHEMA_VERSION}")
@@ -247,6 +272,7 @@ def _validate_ledger(state: dict) -> None:
             isinstance(k, str) and k and isinstance(v, record_type) for k, v in records.items()
         ):
             raise ValueError(f"Invalid ledger field: {field}")
+    _validate_messages(state["messages"])
     if "secretarySession" not in state:
         raise ValueError("Missing ledger field: secretarySession")
     _validate_secretary_session(state["secretarySession"])
@@ -274,16 +300,25 @@ def _locked(root: str, *, write=False):
         yield fd
 
 
-def probe(root: str) -> str:
+@contextmanager
+def inspect_desk(root: str):
+    """Hold one shared desk lock and inspect status plus optional config/state."""
     with _locked(root) as desk:
         if not _exists(desk, ".secretary"):
-            return "missing"
+            yield "missing", desk, None, None
+            return
         with _child(desk, ".secretary", private=False) as sec:
             try:
-                _snapshot(sec)
+                cfg, state, _ = _snapshot(sec)
             except _Legacy:
-                return "legacy"
-            return "ready"
+                yield "legacy", desk, None, None
+                return
+        yield "ready", desk, cfg, state
+
+
+def probe(root: str) -> str:
+    with inspect_desk(root) as (status, _, _, _):
+        return status
 
 
 def _code_dir(path: str) -> str:
@@ -444,13 +479,32 @@ def load(root: str) -> dict:
         return state
 
 
-def mutate(root: str, fn: Callable[[dict], Any]) -> Any:
-    """Run a short in-place ledger mutation. No external work or nested transactions."""
+def _mutate_locked(
+    root: str,
+    fn: Callable[[int, dict, dict], Any],
+    *,
+    publish: bool = True,
+) -> Any:
     with _ready(root, write=True) as (desk, sec, cfg, state, before):
-        result = fn(state)
-        if _save_changes(sec, state, before):
+        result = fn(desk, cfg, state)
+        if _save_changes(sec, state, before) and publish:
             publish_views(desk, cfg, state)
         return result
+
+
+def mutate(root: str, fn: Callable[[dict], Any], *, publish: bool = True) -> Any:
+    """Run a short in-place ledger mutation. No external work or nested transactions."""
+    return _mutate_locked(root, lambda _desk, _cfg, state: fn(state), publish=publish)
+
+
+def mutate_with_desk(
+    root: str,
+    fn: Callable[[int, dict, dict], Any],
+    *,
+    publish: bool = True,
+) -> Any:
+    """Run an in-place ledger mutation with access to the locked desk fd and config."""
+    return _mutate_locked(root, fn, publish=publish)
 
 
 def watcher_lock_path(root: str, actor: str, generation: str) -> str:
@@ -459,20 +513,40 @@ def watcher_lock_path(root: str, actor: str, generation: str) -> str:
         return os.path.join(path, ".secretary", _WATCHERS, filename)
 
 
-def is_watcher_active(root: str, actor: str, generation: str) -> bool:
+def _is_watcher_active_in(watchers: int, actor: str, generation: str) -> bool:
     filename = _validate_watcher_identity(actor, generation)
+    try:
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=watchers)
+    except FileNotFoundError:
+        return False
+    try:
+        _regular(os.fstat(fd))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def is_watcher_active(root: str, actor: str, generation: str) -> bool:
+    _validate_watcher_identity(actor, generation)
     with _directory(root, desk=True) as (desk, _), _child(desk, ".secretary") as sec, _child(sec, _WATCHERS) as watchers:
-        try:
-            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=watchers)
-        except FileNotFoundError:
-            return False
-        try:
-            _regular(os.fstat(fd))
+        return _is_watcher_active_in(watchers, actor, generation)
+
+
+def watcher_active_map(desk_fd: int, targets: Iterable[tuple[str, str]]) -> dict[str, bool | None]:
+    """Batch-check watcher liveness under a caller-held desk_fd; returns {actor: bool | None}."""
+    items = list(targets)
+    if not items:
+        return {}
+    with _child(desk_fd, ".secretary") as sec, _child(sec, _WATCHERS) as watchers:
+        result: dict[str, bool | None] = {}
+        for actor, generation in items:
             try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-        finally:
-            os.close(fd)
+                result[actor] = _is_watcher_active_in(watchers, actor, generation)
+            except (OSError, ValueError):
+                result[actor] = None
+        return result
