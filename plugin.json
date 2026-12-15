@@ -1,5 +1,5 @@
 {
   "name": "agy-secretary",
   "version": "0.1.0",
-  "description": "Lightweight personal AI secretary workbench for AGY: atomic ledger and views, bidirectional mailbox with blocking watch, employee registration, and lightweight AGY hooks."
+  "description": "面向 AGY 的轻量个人秘书工作台插件：提供原子账本与生成视图、带阻塞监听的双向信箱、员工登记及轻量 AGY Hook。"
 }

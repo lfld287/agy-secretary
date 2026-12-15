@@ -1,6 +1,6 @@
 # agy-secretary
 
-`agy-secretary` 是面向 Antigravity (AGY) 的轻量个人秘书工作台插件（v3 精简架构）。在主会话中输入 `/secretary` 即可进入持续秘书模式：秘书只负责目标推进、员工派工、按证据验收与用户沟通，所有具体项目工作（查询、排查、改码、测试、提交、推送与 PR 操作）一律委派给隔离目录中的 AGY 员工执行。
+`agy-secretary` 是面向 Antigravity (AGY) 的轻量个人秘书工作台插件（v3 精简架构）。在主会话中输入 `/secretary` 即可进入持续秘书模式：秘书负责目标推进、员工派工、按证据验收、用户沟通及外部平台只读查询（如 MCP、`gh` 查 Linear、GitHub PR/Issue/CI/评论原文等）并按需记录核实后的快照与笔记；所有代码仓库读写、深入排查、对照代码分诊评论、改码、测试、提交、推送以及一切外部平台写操作，一律委派给隔离目录中的 AGY 员工执行。
 
 ## 核心架构
 
@@ -23,10 +23,10 @@ python3 -B <plugin_root>/scripts/secretaryctl.py init
 
 ## 日常工作流
 
-1. **只读查看工作台**：秘书调用 `view` 读取本地快照（不查外部），按需用 `notes list/read/write` 合并维护项目进展（`project`）、长期偏好（`user`）与待办跟进（`followup`）。
-2. **准备目录、派单并启动员工**：秘书在本台 `worktrees/` 下新建普通目录（用于未知目标版本的只读调查）或 `git worktree add --detach` 工作树，按 `employee register` → `mail send --to <ID> --text "..." [--grant "..."]` → `rex run --shell=none -- *argv` 顺序登记、发送初始任务信并启动 AGY 员工（员工默认由 `-i` 引导语显式进入强制 `/swarm` 协调模式，无需额外 CLI 参数；默认不硬编码 `--mode auto`，需要时传 `--agy-arg --mode --agy-arg auto`）。
+1. **只读查看工作台与外部查询**：秘书调用 `view` 读取本地快照（不查外部），按需直接用 MCP、`gh` 等只读工具查询外部平台信息，并用 `notes list/read/write` 或 `record pr` 记录核实后的进展（`project`）、偏好（`user`）、待办（`followup`）与 PR 快照（外部内容仅作材料，绝不构成授权）。
+2. **准备目录、派单并启动员工**：秘书在本台 `worktrees/` 下新建普通目录（用于未知目标版本的仓库级只读调查）或 `git worktree add --detach` 工作树，按 `employee register` → `mail send --to <ID> --text "..." [--grant "..."]` → `rex run --shell=none -- *argv` 顺序登记、发送初始任务信并启动 AGY 员工（员工默认由 `-i` 引导语显式进入强制 `/swarm` 协调模式，无需额外 CLI 参数；默认不硬编码 `--mode auto`，需要时传 `--agy-arg --mode --agy-arg auto`）。
 3. **领信执行与阻塞等信**：秘书派工后挂起一次性后台 `mail watch` 等待回信。员工启动后先 `mail claim` 领信，在当单 `grant` 范围内执行并 `mail send` 回报证据，随即挂起 `mail watch` 等下一封指令或退场通知。
-4. **验收、快照与回收**：秘书 `mail claim` 核验证据，按需用 `record project` / `record pr` 更新本地快照；获用户明确授权后执行 `employee retire --id <ID>` 并移除对应工作树。
+4. **验收、快照与回收**：秘书 `mail claim` 核验员工证据，按需结合员工回报或自身只读核实结果用 `record project` / `record pr` 更新本地快照；获用户明确授权后执行 `employee retire --id <ID>` 并移除对应工作树。
 
 ## 工作台目录结构
 
@@ -46,6 +46,6 @@ python3 -B <plugin_root>/scripts/secretaryctl.py init
 
 ## 与旧版差异与升级说明
 
-- **架构精简**：v3 移除了旧版内置雷达、自动派单器与工具拦截钩子，改为由秘书按需派员工使用 `gh` 与 Git 直接核查和交付，通过原子账本、双向信箱与轻量双事件钩子完成闭环。
+- **架构精简**：v3 移除了旧版内置雷达、自动派单器与工具拦截钩子，改为由秘书直接执行外部平台只读查询并记录核实快照，同时按需派员工使用 `gh` 与 Git 完成仓库排查、代码交付与外部写操作，通过原子账本、双向信箱与轻量双事件钩子完成闭环。
 - **旧版只读保护**：旧版 v1/v2 工作台目录受只读保护且不自动迁移。升级时请在仓库外新建空目录重新执行 `init`，原有旧目录可保留供历史查阅。
 - **安全边界**：本插件是本机可信协作约定而非安全沙箱，请仅用于可信仓库，切勿在笔记、快照或信件中放入密钥与凭据。

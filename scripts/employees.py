@@ -252,16 +252,13 @@ def _build_argv(canonical_root: str, worktree_path: str, emp_id: str, generation
     )
     merged_agy_args = _merge_settings_args(worktree_path, extra_agy_args)
     prompt = (
-        "Explicitly enter /swarm coordinator mode (agy -i swallows a bare leading /swarm): "
-        f"first read {json.dumps(str(employee_doc))} for your employee mailbox and authorization protocol "
-        f"and {json.dumps(str(native_swarm_skill))} "
-        f"(also read {json.dumps(str(swarm_addon))} if it exists). "
-        f"Then immediately run `python3 -B {shlex.quote(str(ctl_script))} mail claim` "
-        "to claim your initial task. "
-        "Strictly act as a Swarm Coordinator using the `swarm` tool (`title`, `add`, etc.) to delegate "
-        "all technical investigation, code changes, testing, and verification to Swarm members; "
-        "never degrade into a single agent doing the work directly, and strictly obey the current "
-        "letter's top-level `grant` authorization boundary."
+        "请显式进入 /swarm 协调模式（`agy -i` 会吞掉裸开头的 `/swarm`，故本提示词不得以 `/` 开头）："
+        f"请先阅读 {json.dumps(str(employee_doc))}（员工信箱与授权规程）"
+        f"及 {json.dumps(str(native_swarm_skill))}"
+        f"（若 {json.dumps(str(swarm_addon))} 存在也请一并阅读）。"
+        f"随后立即运行 `python3 -B {shlex.quote(str(ctl_script))} mail claim` 领取你的初始任务。"
+        "请严格作为 Swarm Coordinator，使用 `swarm` 工具（`title`、`add` 等）将所有技术调查、代码修改、测试与核验派发给 Swarm 成员执行，"
+        "绝不退化为单 Agent 直接代劳，并严格遵守当前信件顶层 `grant` 授权边界。"
     )
     argv = ["/usr/bin/env"]
     for name in _UNSET_ENV:

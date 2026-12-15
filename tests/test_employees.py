@@ -86,6 +86,8 @@ class TestEmployees(unittest.TestCase):
         self.assertFalse(prompt.lstrip().startswith("/"))
         self.assertIn("Swarm Coordinator", prompt)
         self.assertIn("grant", prompt)
+        self.assertNotIn("Explicitly enter", prompt)
+        self.assertIn("请显式进入 /swarm 协调模式", prompt)
         self.assertNotIn("refs/heads/feat", prompt)
 
         expected_settings = json.dumps({"trustedWorkspaces": [os.path.realpath(str(self.wt))]}, separators=(",", ":"))
