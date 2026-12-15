@@ -71,4 +71,4 @@ ctl mail watch [--timeout N] [--poll-interval N]
   - `user`：用户明确的决定、长期偏好与适用范围。
   - `followup`：待办、承诺与提醒条件，结清即更新原项。
 - **参考文档**：员工启动与回收见 [references/rex-launch.md](references/rex-launch.md)；PR 评论分诊见 [references/pr-comments.md](references/pr-comments.md)；员工侧信箱规程见 [references/employee.md](references/employee.md)。
-- **退出**：用户调用 `/secretary off` 或 `/secretary exit` 时即时结束秘书模式。
+- **暂停与退出**：`/secretary pause` 仅将未落盘记忆/快照写入工作台，跳过未领回信、不派工不挂 `mail watch`，本轮结束自动停机；`/secretary off` 或 `/secretary exit` 即时退出。

@@ -815,6 +815,169 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertEqual(json.loads(probe.stdout), {"result": {}, "heavy": []})
 
+    def test_secretary_pause_two_phase_lifecycle_and_compaction(self) -> None:
+        import notes
+
+        session_file = self.art / "scratch" / "secretary_session.json"
+        employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), "emp-pause")
+        reply_body = "EMPLOYEE_PAUSE_REPLY_999"
+        letters.send(self.root, to="secretary", text=reply_body, env=self.emp_env, cwd=str(self.wt), conversation_id="emp-pause")
+
+        # Enter secretary normally first.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-p1", invocationNum=0, lastUserInput="/secretary", stepCount=10))
+        self.assertEqual(rc, 0)
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-p1")
+
+        # Trigger /agy-secretary:secretary pause with pending reply.
+        rc, out, _ = _run_hook(
+            self._payload("PreInvocation", cid="sec-p1", invocationNum=0, lastUserInput="/agy-secretary:secretary pause", stepCount=15)
+        )
+        self.assertEqual(rc, 0)
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("/secretary pause", msg)
+        self.assertIn(self.root, msg)
+        self.assertIn(CTL_PATH, msg)
+        self.assertIn("1 封未领员工回信", msg)
+        self.assertIn("严格禁止", msg)
+        self.assertIn("mail claim", msg)
+        self.assertNotIn(reply_body, msg)
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-p1")
+
+        saved = json.loads(session_file.read_text(encoding="utf-8"))
+        self.assertTrue(saved["sec-p1"]["pausing"])
+        self.assertEqual(saved["sec-p1"]["maxObservedSteps"], 15)
+
+        # Status during pausing distinguishes pausing state.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-p1", invocationNum=0, lastUserInput="/secretary status", stepCount=15))
+        self.assertEqual(rc, 0)
+        self.assertIn("正在落盘暂停（本会话）", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Real notes.write succeeds during pause turn because secretarySession is still active.
+        os.chdir(self.root)
+        notes.write(self.root, "project", "pause-topic", "flushed note", "0")
+
+        # PreInvocation with invocationNum > 0 and pending mail: no mail claim wake, preserves pausing=True & updates maxObservedSteps.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-p1", invocationNum=1, lastUserInput="", stepCount=18))
+        self.assertEqual((rc, out), (0, {}))
+        saved = json.loads(session_file.read_text(encoding="utf-8"))
+        self.assertTrue(saved["sec-p1"]["pausing"])
+        self.assertEqual(saved["sec-p1"]["maxObservedSteps"], 18)
+
+        # PreInvocation with invocationNum == 0 (interrupted turn continuation): no mail claim, injects short pause reminder.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-p1", invocationNum=0, lastUserInput="resume", stepCount=19))
+        self.assertEqual(rc, 0)
+        rem_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("/secretary pause", rem_msg)
+        self.assertIn(self.root, rem_msg)
+        self.assertIn(CTL_PATH, rem_msg)
+        self.assertNotIn("请运行", rem_msg)
+        saved = json.loads(session_file.read_text(encoding="utf-8"))
+        self.assertTrue(saved["sec-p1"]["pausing"])
+        self.assertEqual(saved["sec-p1"]["maxObservedSteps"], 19)
+
+        # Compaction during pausing: re-injects <agy-secretary> + pause reminder, no mail claim wake, preserves pausing=True.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-p1", invocationNum=0, lastUserInput="after compact", stepCount=4))
+        self.assertEqual(rc, 0)
+        comp_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<agy-secretary>", comp_msg)
+        self.assertIn("/secretary pause", comp_msg)
+        self.assertNotIn("请运行", comp_msg)
+        saved = json.loads(session_file.read_text(encoding="utf-8"))
+        self.assertTrue(saved["sec-p1"]["pausing"])
+        self.assertEqual(saved["sec-p1"]["maxObservedSteps"], 4)
+
+        # Non-final Stop (terminationReason != NO_TOOL_CALL or continuationActive=True) does NOT stop early.
+        for stop_extra in ({"terminationReason": "TOOL_CALL", "continuationActive": False}, {"terminationReason": "NO_TOOL_CALL", "continuationActive": True}):
+            rc, out, _ = _run_hook(self._payload("Stop", cid="sec-p1", **stop_extra))
+            self.assertEqual((rc, out), (0, {}))
+            self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-p1")
+            self.assertTrue(session_file.exists())
+
+        # Final Stop with pending mail: does NOT block, deactivates secretary and deletes local session.
+        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-p1", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        self.assertEqual((rc, out), (0, {}))
+        self.assertIsNone(employees.current_secretary_session(self.root))
+        self.assertFalse(session_file.exists())
+
+        # Subsequent PreInvocation and Stop are silent {}.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-p1", invocationNum=0, lastUserInput="hi", stepCount=5))
+        self.assertEqual((rc, out), (0, {}))
+        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-p1", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        self.assertEqual((rc, out), (0, {}))
+
+    def test_secretary_pause_edge_cases(self) -> None:
+        session_file = self.art / "scratch" / "secretary_session.json"
+
+        # Unknown subcommand lists /secretary pause.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-u", invocationNum=0, lastUserInput="/secretary bogus"))
+        self.assertEqual(rc, 0)
+        self.assertIn("/secretary pause", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Missing workbench -> clears stale local session if any and reports inactive.
+        missing = self.base / "missing-pause"
+        missing.mkdir()
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-m", cwd=str(missing), invocationNum=0, lastUserInput="/secretary pause"))
+        self.assertEqual(rc, 0)
+        self.assertIn("无需落盘", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Inactive workbench -> reports inactive without error.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-inact", invocationNum=0, lastUserInput="/secretary pause"))
+        self.assertEqual(rc, 0)
+        self.assertIn("无需落盘", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Taken over by sec-other -> cleans own local session, never clears sec-other's ledger session.
+        rc, _, _ = _run_hook(self._payload("PreInvocation", cid="sec-old", invocationNum=0, lastUserInput="/secretary", stepCount=3))
+        self.assertEqual(rc, 0)
+        self.assertTrue(session_file.is_file())
+        employees.activate_secretary(self.root, "sec-other")
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-old", invocationNum=0, lastUserInput="/secretary pause", stepCount=4))
+        self.assertEqual(rc, 0)
+        self.assertIn("已被其他会话接管", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(session_file.exists())
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-other")
+
+        # Direct /secretary pause after init (no local session file yet) works and auto-stops on Stop.
+        employees.activate_secretary(self.root, "sec-init")
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-init", invocationNum=0, lastUserInput="/secretary pause", stepCount=2))
+        self.assertEqual(rc, 0)
+        self.assertIn("/secretary pause", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-init"]["pausing"])
+        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-init", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        self.assertEqual((rc, out), (0, {}))
+        self.assertIsNone(employees.current_secretary_session(self.root))
+        self.assertFalse(session_file.exists())
+
+        # session_path is None (missing artifactDirectoryPath) -> keeps session active and warns to run /secretary off.
+        employees.activate_secretary(self.root, "sec-noart")
+        no_art_payload = self._payload("PreInvocation", cid="sec-noart", invocationNum=0, lastUserInput="/secretary pause")
+        del no_art_payload["artifactDirectoryPath"]
+        rc, out, _ = _run_hook(no_art_payload)
+        self.assertEqual(rc, 0)
+        no_art_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("/secretary off", no_art_msg)
+        self.assertIn(self.root, no_art_msg)
+        self.assertIn(CTL_PATH, no_art_msg)
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-noart")
+
+        # Mid-pause /secretary on resumes normal mode (pending mail blocks Stop again).
+        employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), "emp-e")
+        letters.send(self.root, to="secretary", text="pending-e", env=self.emp_env, cwd=str(self.wt), conversation_id="emp-e")
+        employees.activate_secretary(self.root, "sec-res")
+        _run_hook(self._payload("PreInvocation", cid="sec-res", invocationNum=0, lastUserInput="/secretary pause", stepCount=5))
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-res", invocationNum=0, lastUserInput="/secretary on", stepCount=6))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("pausing", json.loads(session_file.read_text(encoding="utf-8"))["sec-res"])
+        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-res", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        self.assertEqual(out["decision"], "continue")
+
+        # Mid-pause /secretary off exits immediately.
+        _run_hook(self._payload("PreInvocation", cid="sec-res", invocationNum=0, lastUserInput="/secretary pause", stepCount=7))
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-res", invocationNum=0, lastUserInput="/secretary off", stepCount=8))
+        self.assertEqual(rc, 0)
+        self.assertIn("已退出秘书模式", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIsNone(employees.current_secretary_session(self.root))
+        self.assertFalse(session_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

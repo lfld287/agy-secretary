@@ -88,7 +88,18 @@ def _load_local_session(session_path: str | None, conv_id: str) -> dict[str, Any
     wb_root, max_steps = entry.get("workbenchRoot"), entry.get("maxObservedSteps", 0)
     if not isinstance(wb_root, str) or not os.path.isabs(wb_root) or "\0" in wb_root:
         return None
-    return {"workbenchRoot": wb_root, "maxObservedSteps": max_steps if type(max_steps) is int and max_steps >= 0 else 0}
+    return {
+        "workbenchRoot": wb_root,
+        "maxObservedSteps": max_steps if type(max_steps) is int and max_steps >= 0 else 0,
+        "pausing": entry.get("pausing") is True,
+    }
+
+
+def _session_entry(wb_root: str, max_steps: int, pausing: bool = False) -> dict[str, Any]:
+    entry: dict[str, Any] = {"workbenchRoot": wb_root, "maxObservedSteps": max_steps}
+    if pausing:
+        entry["pausing"] = True
+    return entry
 
 
 def _update_local_session(session_path: str | None, conv_id: str, entry: dict[str, Any] | None) -> None:
@@ -227,24 +238,24 @@ def _safe_inspect_status(wb: Any, path: str) -> tuple[str, dict[str, Any] | None
 
 def _resolve_secretary_root(
     wb: Any, session_path: str | None, conv_id: str, cwd: str | None
-) -> tuple[str | None, int, bool]:
+) -> tuple[str | None, int, bool, bool]:
     rec = _load_local_session(session_path, conv_id)
     if rec is not None:
-        return rec["workbenchRoot"], rec["maxObservedSteps"], True
+        return rec["workbenchRoot"], rec["maxObservedSteps"], True, rec["pausing"]
     if isinstance(cwd, str) and _safe_probe(wb, cwd) == "ready":
-        return os.path.realpath(cwd), 0, False
-    return None, 0, False
+        return os.path.realpath(cwd), 0, False, False
+    return None, 0, False, False
 
 
 def _handle_secretary_cmd(
     wb: Any, employees: Any, letters: Any, cmd_arg: str,
     payload: dict[str, Any], session_path: str | None, conv_id: str, cwd: str,
 ) -> dict[str, Any]:
-    if cmd_arg not in ("", "on", "off", "exit", "status"):
-        return _inject("[agy-secretary] 仅支持 `/secretary`、`/secretary on`、`/secretary status`、`/secretary off`、`/secretary exit`。")
+    if cmd_arg not in ("", "on", "pause", "off", "exit", "status"):
+        return _inject("[agy-secretary] 仅支持 `/secretary`、`/secretary on`、`/secretary pause`、`/secretary status`、`/secretary off`、`/secretary exit`。")
 
     if cmd_arg in ("off", "exit"):
-        wb_root, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+        wb_root, _, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
         target = wb_root or cwd
         if _safe_probe(wb, target) == "ready":
             employees.deactivate_secretary(target, conv_id)
@@ -252,7 +263,7 @@ def _handle_secretary_cmd(
         return _inject("已退出秘书模式。此前的秘书身份与规则均已作废失效，后续按普通对话处理。")
 
     if cmd_arg == "status":
-        wb_root, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+        wb_root, _, _, pausing = _resolve_secretary_root(wb, session_path, conv_id, cwd)
         target = wb_root or cwd
         status, state = _safe_inspect_status(wb, target)
         if status != "ready" or state is None:
@@ -260,8 +271,51 @@ def _handle_secretary_cmd(
         session = state.get("secretarySession")
         active = session is not None and session.get("conversationId") == conv_id
         pending = len(letters.pending_messages(state, "secretary"))
-        label = "活跃（本会话）" if active else ("已被其他会话接管" if session else "未激活")
+        if active:
+            label = "正在落盘暂停（本会话）" if pausing else "活跃（本会话）"
+        else:
+            label = "已被其他会话接管" if session else "未激活"
         return _inject(f"[agy-secretary] 秘书状态：{label}；工作台：{_safe_display_path(target)}；待领员工回信：{pending} 封。")
+
+    if cmd_arg == "pause":
+        wb_root, prev_max, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+        target = wb_root or cwd
+        status, state = _safe_inspect_status(wb, target)
+        session = state.get("secretarySession") if status == "ready" and state is not None else None
+        if status != "ready" or state is None or session is None or session.get("conversationId") != conv_id:
+            _update_local_session(session_path, conv_id, None)
+            if status != "ready" or state is None:
+                reason = f"当前未激活秘书模式（工作台状态：{status}）"
+            elif session is not None:
+                reason = "当前会话已非活跃秘书（已被其他会话接管）"
+            else:
+                reason = "当前未激活秘书模式"
+            return _inject(f"[agy-secretary] {reason}，无需落盘，已处于非活跃状态（可安全清空上下文）。")
+
+        pending = len(letters.pending_messages(state, "secretary"))
+        pending_note = (
+            f"当前信箱有 {pending} 封未领员工回信，请跳过不领取、不处理，留待下次 `/secretary` 接手。"
+            if pending > 0
+            else "当前信箱无未领员工回信。"
+        )
+        if session_path is None:
+            return _inject(
+                f"[agy-secretary] 已进入 `/secretary pause` 落盘收尾（工作台：{_safe_display_path(target)}；命令：`{_ctl_cmd()}`），但当前环境缺少 `artifactDirectoryPath`，无法自动停机：\n"
+                f"1. 请先将尚未落盘的进展（`project`）、决定/偏好（`user`）、待办（`followup`）及已核实快照择要写入工作台（无新增则跳过；{pending_note}）；\n"
+                "2. 严格禁止调用 `mail claim`、派工（`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起 `mail watch` 或开启新任务；\n"
+                "3. 落盘完成后请手动执行 `/secretary off` 以退出秘书模式并终止后台监听。"
+            )
+
+        steps = _step_count(payload)
+        steps_val = steps if steps is not None else prev_max
+        _update_local_session(session_path, conv_id, _session_entry(target, steps_val, pausing=True))
+        return _inject(
+            f"[agy-secretary] 已进入 `/secretary pause` 落盘收尾阶段（工作台：{_safe_display_path(target)}；命令：`{_ctl_cmd()}`；工作台仍保持活跃以完成本轮落盘，本轮结束时 Hook 将自动退出秘书模式并终止后台监听）：\n"
+            "1. 立刻将当前上下文中尚未落盘的重要进展（`project`）、用户决定/偏好（`user`）、待办/承诺（`followup`）及已核实但未记录的 project/PR 快照择要合并写入工作台（无新增内容则跳过写入；如 `viewsStale` 可 `render`）；\n"
+            f"2. 严格禁止调用 `mail claim`（{pending_note}）；\n"
+            "3. 严格禁止派工（`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起后台 `mail watch` 或开启新调查/新任务；\n"
+            "4. 完成后向用户简明汇报：已落盘清单（或说明无需新增落盘）、待领回信数（若有）与在途员工继续运行状态，并明确告知「本轮结束后将自动停止秘书处理，可安全清空上下文」。"
+        )
 
     if not os.path.isabs(cwd):
         return _inject("[agy-secretary] 当前目录无效，无法进入秘书模式。")
@@ -277,7 +331,7 @@ def _handle_secretary_cmd(
         return _inject(f"[agy-secretary] 检测到旧版工作台（只读保护，未作任何修改）。请新建独立空目录并运行 `{_ctl_cmd('init')}` 创建 v3 工作台。")
 
     wb_root = res["workbenchRoot"]
-    _update_local_session(session_path, conv_id, {"workbenchRoot": wb_root, "maxObservedSteps": _step_count(payload) or 0})
+    _update_local_session(session_path, conv_id, _session_entry(wb_root, _step_count(payload) or 0))
     parts = [_identity_block(wb_root), res["snapshot"]]
     pending = int(res.get("pending", 0))
     if pending > 0:
@@ -292,7 +346,7 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
     if cmd_arg is not None:
         return _handle_secretary_cmd(wb, employees, letters, cmd_arg, payload, session_path, conv_id, cwd)
 
-    wb_root, prev_max, from_local = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+    wb_root, prev_max, from_local, pausing = _resolve_secretary_root(wb, session_path, conv_id, cwd)
     if not wb_root:
         return {}
     try:
@@ -301,6 +355,8 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
             compacted = from_local and steps is not None and steps < prev_max
             newly_attached = session_path is not None and not from_local
             need_bootstrap = compacted or newly_attached
+            inv = payload.get("invocationNum")
+            new_turn = inv is None or (type(inv) is int and inv == 0)
             parts: list[str] = []
             with wb.inspect_desk(wb_root) as (status, desk_fd, cfg, state):
                 session = state.get("secretarySession") if status == "ready" and state is not None else None
@@ -322,20 +378,32 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
                         skill_block = bootstrap.render_skill_block(_PLUGIN_ROOT)
                         if skill_block:
                             parts.append(skill_block)
-            wake_res = letters.wake(wb_root, cwd=cwd or wb_root, conversation_id=conv_id)
-            if wake_res.get("wake"):
-                n = int(wake_res.get("count", 1))
-                parts.append(f"[agy-secretary] 秘书信箱有 {n} 封员工新回信，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
+            if pausing:
+                if compacted or new_turn:
+                    parts.append(
+                        f"[agy-secretary] 当前仍处于 `/secretary pause` 落盘收尾中（工作台：{_safe_display_path(wb_root)}；命令：`{_ctl_cmd()}`）："
+                        "仅完成工作台落盘收尾即可在本轮结束时自动停机；严禁调用 `mail claim`、派工、回收或挂起 `mail watch`。"
+                        "如需取消暂停请输 `/secretary on`，立即退出请输 `/secretary off`。"
+                    )
+            else:
+                wake_res = letters.wake(wb_root, cwd=cwd or wb_root, conversation_id=conv_id)
+                if wake_res.get("wake"):
+                    n = int(wake_res.get("count", 1))
+                    parts.append(f"[agy-secretary] 秘书信箱有 {n} 封员工新回信，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
             if newly_attached:
-                _update_local_session(session_path, conv_id, {"workbenchRoot": wb_root, "maxObservedSteps": steps or 0})
+                _update_local_session(session_path, conv_id, _session_entry(wb_root, steps or 0, pausing=pausing))
             elif steps is not None and (compacted or steps > prev_max):
-                _update_local_session(session_path, conv_id, {"workbenchRoot": wb_root, "maxObservedSteps": steps})
+                _update_local_session(session_path, conv_id, _session_entry(wb_root, steps, pausing=pausing))
             return _inject("\n\n".join(parts)) if parts else {}
 
         if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and _not_continuing(payload):
             state = wb.load(wb_root)
             session = state.get("secretarySession")
             if session is None or session.get("conversationId") != conv_id:
+                _update_local_session(session_path, conv_id, None)
+                return {}
+            if pausing:
+                employees.deactivate_secretary(wb_root, conv_id)
                 _update_local_session(session_path, conv_id, None)
                 return {}
             if letters.pending_messages(state, "secretary"):
