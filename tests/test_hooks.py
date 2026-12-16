@@ -978,6 +978,155 @@ class TestHooks(unittest.TestCase):
         self.assertIsNone(employees.current_secretary_session(self.root))
         self.assertFalse(session_file.exists())
 
+    def test_snapshot_topic_revision_and_cas_write(self) -> None:
+        import notes
+        import re
+
+        os.chdir(self.root)
+        # >2KB multi-byte Chinese note (4500 UTF-8 bytes, 1500 chars <= 4096) gets full SHA-256 rev in snapshot.
+        cn_text = "中" * 1500
+        created = notes.write(self.root, "project", "cn-long", cn_text, "0")
+        (self.desk / "notes" / "huge.md").write_text("H" * 20_000, encoding="utf-8")
+        unreadable = self.desk / "notes" / "unreadable.md"
+        unreadable.write_text("secret", encoding="utf-8")
+        unreadable.chmod(0o000)
+        self.addCleanup(lambda: unreadable.chmod(0o600) if unreadable.exists() else None)
+
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-rev", invocationNum=0, lastUserInput="/secretary"))
+        self.assertEqual(rc, 0)
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        m = re.search(r"project/cn-long \(\d{4}-\d{2}-\d{2} \| rev=([0-9a-f]{64})\):", msg)
+        self.assertIsNotNone(m, msg)
+        snap_rev = m.group(1)
+        self.assertEqual(snap_rev, created["revision"])
+
+        # Direct CAS write using snapshot revision without calling notes.read().
+        updated = notes.write(self.root, "project", "cn-long", "updated-cn", snap_rev)
+        self.assertTrue(updated["changed"])
+
+        self.assertRegex(msg, r"project/huge \(\d{4}-\d{2}-\d{2} \| rev=-\):")
+        self.assertRegex(msg, r"project/unreadable \(\d{4}-\d{2}-\d{2} \| rev=-\): \(unreadable\)")
+
+    def test_employee_bootstrap_compaction_fail_open_and_single_bind_wake(self) -> None:
+        import bootstrap
+        import hook_dispatcher
+
+        fake_home = self.base / "fake-home"
+        ns_dir = fake_home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "native_swarm"
+        sa_dir = fake_home / ".gemini" / "config" / "plugins" / "agy-fleet" / "rules"
+        ns_dir.mkdir(parents=True)
+        sa_dir.mkdir(parents=True)
+        (ns_dir / "SKILL.md").write_text(
+            "---\nname: native-swarm\n---\nNATIVE_SWARM_BODY [/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]\n",
+            encoding="utf-8",
+        )
+        (sa_dir / "swarm-addon.md").write_text(
+            "---\nrule: addon\n---\nSWARM_ADDON_BODY\n",
+            encoding="utf-8",
+        )
+
+        # 1. Wrong cwd -> zero writes (no employee_session.json).
+        rc, out, _ = _run_hook(
+            self._payload("PreInvocation", cid="emp-boot", cwd=self.root, invocationNum=0, stepCount=0),
+            env={**self.emp_env, "HOME": str(fake_home)},
+        )
+        self.assertEqual((rc, out), (0, {}))
+        self.assertEqual(list(self.art.iterdir()), [])
+
+        # 2. First bind + pending mail -> single bind_and_wake, pre-injects protocols without secrets.
+        body, grant = "SECRET_BODY_BOOT", "SECRET_GRANT_BOOT"
+        letters.send(self.root, to=self.emp_id, text=body, grant=grant, env={}, cwd=self.root)
+        with (
+            mock.patch.object(letters, "bind_and_wake", wraps=letters.bind_and_wake) as bw_spy,
+            mock.patch.object(wb, "mutate", wraps=wb.mutate) as mut_spy,
+            mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+        ):
+            out = hook_dispatcher.dispatch_hook(
+                self._payload("PreInvocation", cid="emp-boot", cwd=str(self.wt), invocationNum=0, stepCount=0),
+                env={**self.emp_env, "HOME": str(fake_home)},
+            )
+        self.assertEqual(bw_spy.call_count, 1)
+        self.assertEqual(mut_spy.call_count, 1)
+
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertEqual(msg.count("[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]"), 1)
+        self.assertEqual(msg.count("[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]"), 1)
+        self.assertIn("trigger: bind", msg)
+        self.assertIn("mode: mandatory-swarm-coordinator", msg)
+        self.assertIn("preloaded: employee.md,native_swarm/SKILL.md,swarm-addon.md", msg)
+        self.assertIn("员工信箱操作规程", msg)
+        self.assertIn("NATIVE_SWARM_BODY", msg)
+        self.assertIn("SWARM_ADDON_BODY", msg)
+        self.assertNotIn("name: native-swarm", msg)
+        self.assertNotIn("rule: addon", msg)
+        self.assertIn("mail claim", msg)
+        for secret in (body, grant, self.emp_gen):
+            self.assertNotIn(secret, json.dumps(out))
+
+        emp_sess = self.art / "scratch" / "employee_session.json"
+        self.assertEqual(json.loads(emp_sess.read_text(encoding="utf-8"))["emp-boot"]["maxObservedSteps"], 0)
+
+        # 3. Steady-state continuation -> does not import bootstrap and returns {}.
+        steady_payload = self._payload("PreInvocation", cid="emp-boot", cwd=str(self.wt), invocationNum=1, stepCount=5)
+        probe_code = (
+            f"import json, sys; sys.path.insert(0, {str(SCRIPTS)!r}); import hook_dispatcher; "
+            f"res = hook_dispatcher.dispatch_hook({steady_payload!r}, env={dict(self.emp_env, HOME=str(fake_home))!r}); "
+            "print(json.dumps({'result': res, 'has_bootstrap': 'bootstrap' in sys.modules}))"
+        )
+        probe = subprocess.run([sys.executable, "-B", "-c", probe_code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(json.loads(probe.stdout), {"result": {}, "has_bootstrap": False})
+        self.assertEqual(json.loads(emp_sess.read_text(encoding="utf-8"))["emp-boot"]["maxObservedSteps"], 5)
+
+        # 4. Compaction (stepCount 2 < maxObservedSteps 5) -> re-injects with trigger: compaction.
+        rc, out_cmp, _ = _run_hook(
+            self._payload("PreInvocation", cid="emp-boot", cwd=str(self.wt), invocationNum=0, stepCount=2),
+            env={**self.emp_env, "HOME": str(fake_home)},
+        )
+        self.assertEqual(rc, 0)
+        msg_cmp = out_cmp["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("trigger: compaction", msg_cmp)
+        self.assertIn("[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]", msg_cmp)
+        self.assertEqual(json.loads(emp_sess.read_text(encoding="utf-8"))["emp-boot"]["maxObservedSteps"], 2)
+
+        # 5. Isolated HOME & oversized/symlink docs fail-open without truncating.
+        iso_home = self.base / "iso-home"
+        iso_home.mkdir()
+        block_iso = bootstrap.render_employee_bootstrap(str(PACKAGE), CTL_PATH, trigger="bind", home=str(iso_home))
+        self.assertIn("preloaded: employee.md", block_iso)
+        self.assertNotIn("NATIVE_SWARM_BODY", block_iso)
+
+        oversized_ns = iso_home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "native_swarm"
+        oversized_ns.mkdir(parents=True)
+        (oversized_ns / "SKILL.md").write_text("X" * 40_000, encoding="utf-8")
+        sym_sa = iso_home / ".gemini" / "config" / "plugins" / "agy-fleet" / "rules"
+        sym_sa.mkdir(parents=True)
+        (sym_sa / "swarm-addon.md").symlink_to("/etc/passwd")
+        block_bad = bootstrap.render_employee_bootstrap(str(PACKAGE), CTL_PATH, trigger="bind", home=str(iso_home))
+        self.assertIn("preloaded: employee.md", block_bad)
+        self.assertNotIn("XXXX", block_bad)
+
+        # 6. /secretary pause prompt mentions employee launch.
+        employees.activate_secretary(self.root, "sec-pause-hint")
+        rc, out_p, _ = _run_hook(self._payload("PreInvocation", cid="sec-pause-hint", invocationNum=0, lastUserInput="/secretary pause"))
+        self.assertEqual(rc, 0)
+        self.assertIn("employee launch", out_p["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_snapshot_long_topic_key_outputs_rev_dash(self) -> None:
+        import bootstrap
+        import notes
+
+        long_key = "topic-" + ("a" * 130)
+        res = notes.write(self.root, "project", long_key, "hello\n", "0")
+        rev = res["revision"]
+        with wb.documents(self.root) as (desk_fd, cfg, state):
+            snap = bootstrap.build_snapshot(desk_fd, self.root, cfg, state, trigger="bind")
+        topic_lines = [line for line in snap.splitlines() if "project/topic-" in line]
+        self.assertEqual(len(topic_lines), 1)
+        self.assertIn("rev=-", topic_lines[0])
+        self.assertNotIn(rev, snap)
+
 
 if __name__ == "__main__":
     unittest.main()

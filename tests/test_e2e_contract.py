@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,9 @@ _STUB_AGY = (
     "open(os.environ['STUB_AGY_OUT'], 'w', encoding='utf-8').write(json.dumps({'argv': sys.argv[1:], 'env': dict(os.environ)}))\n"
 )
 _STUB_REX = (
-    "#!/usr/bin/env python3\nimport json, subprocess, sys\nargs = sys.argv[1:]\n"
+    "#!/usr/bin/env python3\nimport json, os, subprocess, sys\nargs = sys.argv[1:]\n"
+    "if os.environ.get('STUB_REX_OUT'):\n"
+    "    open(os.environ['STUB_REX_OUT'], 'w', encoding='utf-8').write(json.dumps({'argv': args}))\n"
     "cwd = args[args.index('-c') + 1] if '-c' in args else None\n"
     "rc = subprocess.run(args[args.index('--') + 1:], cwd=cwd, check=False).returncode\n"
     "if rc: raise SystemExit(rc)\nprint(json.dumps({'block_ids': ['blk-e2e-1']}))\n"
@@ -254,6 +257,158 @@ class TestE2EContract(unittest.TestCase):
         ew_out, ew_err = emp_watch.communicate(timeout=5)
         self.assertEqual(emp_watch.returncode, 0, ew_err)
         self.assertEqual(json.loads(ew_out)["data"]["status"], "endpoint_retired")
+
+    def test_employee_launch_bootstrap_and_snapshot_cas_e2e(self) -> None:
+        sec_cid, sec_cid_2, emp_cid = "sec-e2e-launch-1", "sec-e2e-launch-2", "emp-e2e-launch-1"
+        sec_env = {"ANTIGRAVITY_CONVERSATION_ID": sec_cid}
+        rex_out_path = self.base / "rex_launch.json"
+
+        # 1. Init workbench and activate secretary.
+        self.assertEqual(self._ctl("init", "--root", str(self.repo))[0], 0)
+        self._hook({
+            "hookEventName": "PreInvocation", "conversationId": sec_cid, "rootConversationId": sec_cid,
+            "cwd": self.root, "artifactDirectoryPath": str(self.art), "invocationNum": 0, "lastUserInput": "/secretary",
+        })
+
+        # 1a. Baseline (register + mail send) writes ledger.json and DASHBOARD.md twice.
+        ledger_path = self.desk / ".secretary" / "state" / "ledger.json"
+        dash_path = self.desk / "DASHBOARD.md"
+        base_dir = self.desk / "worktrees" / "baseline-emp"
+        base_dir.mkdir(parents=True)
+        ino_l0, ino_d0 = ledger_path.stat().st_ino, dash_path.stat().st_ino
+        rc, base_reg, _ = self._ctl("employee", "register", "--path", str(base_dir))
+        self.assertEqual(rc, 0)
+        ino_l1, ino_d1 = ledger_path.stat().st_ino, dash_path.stat().st_ino
+        self.assertNotEqual(ino_l1, ino_l0)
+        self.assertNotEqual(ino_d1, ino_d0)
+        base_id = base_reg["data"]["id"]
+        self.assertEqual(self._ctl("mail", "send", "--to", base_id, "--text", "baseline ping", env=sec_env)[0], 0)
+        ino_l2, ino_d2 = ledger_path.stat().st_ino, dash_path.stat().st_ino
+        self.assertNotEqual(ino_l2, ino_l1)
+        self.assertNotEqual(ino_d2, ino_d1)
+        self.assertEqual(self._ctl("employee", "retire", "--id", base_id)[0], 0)
+
+        # 1b. One-stop `employee launch` creates detached worktree, registers, mails & launches in one txn.
+        task_text = "一站式派发核验任务 [LAUNCH_TASK_SENTINEL]"
+        grant_text = "允许运行测试，禁止改写 git 历史 [LAUNCH_GRANT_SENTINEL]"
+        ino_l_pre, ino_d_pre = ledger_path.stat().st_ino, dash_path.stat().st_ino
+        rc, launch_res, raw_launch = self._ctl(
+            "employee", "launch",
+            "--path", "worktrees/launch-emp",
+            "--repo", str(self.repo),
+            "--sha", self.sha,
+            "--source-repo", "org/repo",
+            "--ref", "main",
+            "--auto",
+            "--text", task_text,
+            "--grant", grant_text,
+            env={**sec_env, "STUB_AGY_OUT": str(self.stub_out), "STUB_REX_OUT": str(rex_out_path)},
+        )
+        self.assertEqual(rc, 0, raw_launch)
+        self.assertEqual(set(launch_res["data"].keys()), {"id", "cwd", "blockId", "mail"})
+        self.assertEqual(launch_res["data"]["blockId"], "blk-e2e-1")
+        for forbidden in ("argv", "generation", task_text, grant_text):
+            self.assertNotIn(forbidden, raw_launch)
+        self.assertNotEqual(ledger_path.stat().st_ino, ino_l_pre)
+        self.assertNotEqual(dash_path.stat().st_ino, ino_d_pre)
+
+        emp_id, emp_cwd = launch_res["data"]["id"], launch_res["data"]["cwd"]
+        wt_head = subprocess.check_output(["git", "-C", emp_cwd, "rev-parse", "--verify", "HEAD"], text=True).strip()
+        self.assertEqual(wt_head, self.sha)
+        branch_ref = subprocess.run(["git", "-C", emp_cwd, "symbolic-ref", "-q", "HEAD"], capture_output=True, text=True)
+        self.assertNotEqual(branch_ref.returncode, 0)
+
+        rex_argv = json.loads(rex_out_path.read_text(encoding="utf-8"))["argv"]
+        rex_cmd_tail = rex_argv[rex_argv.index("--") + 1:]
+        self.assertIn("--mode", rex_cmd_tail)
+        self.assertEqual(rex_cmd_tail[rex_cmd_tail.index("--mode") + 1], "auto")
+
+        launched = json.loads(self.stub_out.read_text(encoding="utf-8"))
+        self.assertNotIn("ANTIGRAVITY_CONVERSATION_ID", launched["env"])
+        self.assertIn("--mode", launched["argv"])
+        self.assertEqual(launched["argv"][launched["argv"].index("--mode") + 1], "auto")
+        self.assertEqual(launched["argv"][-2], "-i")
+        launched_prompt = launched["argv"][-1]
+        for marker in ("/swarm", "native_swarm/SKILL.md", "swarm-addon.md", "mail claim"):
+            self.assertIn(marker, launched_prompt)
+        emp_gen = launched["env"][layout.ENV_GENERATION]
+        emp_env = {
+            layout.ENV_ROOT: launched["env"][layout.ENV_ROOT],
+            layout.ENV_ID: emp_id,
+            layout.ENV_GENERATION: emp_gen,
+            "ANTIGRAVITY_CONVERSATION_ID": emp_cid,
+        }
+
+        # 2. Employee cold-start PreInvocation injects bootstrap + wake; steady-state PreInvocation is {}.
+        pre_proc = subprocess.run(
+            [sys.executable, "-B", HOOK],
+            input=json.dumps({
+                "hookEventName": "PreInvocation", "conversationId": emp_cid, "rootConversationId": emp_cid,
+                "cwd": emp_cwd, "artifactDirectoryPath": str(self.art), "invocationNum": 0, "stepCount": 0,
+                "lastUserInput": "start",
+            }, ensure_ascii=False),
+            cwd=str(PACKAGE), env={"PATH": self.stub_path, **emp_env}, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(pre_proc.returncode, 0, pre_proc.stderr)
+        pre_lines = pre_proc.stdout.splitlines()
+        self.assertEqual(len(pre_lines), 1, pre_proc.stdout)
+        pre_lines[0].encode("ascii")
+        emp_pre = json.loads(pre_lines[0])
+        emp_msg = emp_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]", emp_msg)
+        self.assertIn("[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]", emp_msg)
+        self.assertIn("preloaded:", emp_msg)
+        self.assertIn("employee.md", emp_msg)
+        self.assertIn("mail claim", emp_msg)
+        for secret in (task_text, grant_text, emp_gen):
+            self.assertNotIn(secret, pre_lines[0])
+
+        steady_out = self._hook({
+            "hookEventName": "PreInvocation", "conversationId": emp_cid, "rootConversationId": emp_cid,
+            "cwd": emp_cwd, "artifactDirectoryPath": str(self.art), "invocationNum": 1, "stepCount": 2,
+            "lastUserInput": "continue",
+        }, env=emp_env)
+        self.assertEqual(steady_out, {})
+
+        # 3. Employee claims task + grant, replies, and secretary does zero-read CAS note write via snapshot rev.
+        rc, claim_res, _ = self._ctl("mail", "claim", cwd=emp_cwd, env=emp_env)
+        self.assertEqual((rc, len(claim_res["data"]["messages"])), (0, 1))
+        self.assertEqual((claim_res["data"]["messages"][0]["text"], claim_res["data"]["messages"][0]["grant"]), (task_text, grant_text))
+
+        reply_text = "launch 闭环核验通过 [LAUNCH_REPLY_SENTINEL]"
+        self.assertEqual(self._ctl("mail", "send", "--text", reply_text, cwd=emp_cwd, env=emp_env)[0], 0)
+        rc, sec_claim, _ = self._ctl("mail", "claim", env=sec_env)
+        self.assertEqual((rc, sec_claim["data"]["messages"][0]["text"]), (0, reply_text))
+
+        long_cn_note = ("中文多字节项目进度与契约核验记录。" * 60) + "尾部标识"
+        self.assertGreater(len(long_cn_note.encode("utf-8")), 2048)
+        self.assertEqual(
+            self._ctl("notes", "write", "--kind", "project", "--topic", "cas-cn-note", "--expected-revision", "0", "--text", long_cn_note, env=sec_env)[0],
+            0,
+        )
+
+        takeover_out = self._hook({
+            "hookEventName": "PreInvocation", "conversationId": sec_cid_2, "rootConversationId": sec_cid_2,
+            "cwd": self.root, "artifactDirectoryPath": str(self.art), "invocationNum": 0, "lastUserInput": "/secretary",
+        })
+        takeover_msg = takeover_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        rev_match = re.search(r"project/cas-cn-note \([^|]+ \| rev=([0-9a-f]{64})\)", takeover_msg)
+        self.assertIsNotNone(rev_match, takeover_msg)
+        assert rev_match is not None
+        snap_rev = rev_match.group(1)
+
+        updated_cn_note = "免读直写 CAS 更新成功：" + ("新进度。" * 20)
+        rc, cas_res, _ = self._ctl(
+            "notes", "write", "--kind", "project", "--topic", "cas-cn-note",
+            "--expected-revision", snap_rev, "--text", updated_cn_note,
+            env={"ANTIGRAVITY_CONVERSATION_ID": sec_cid_2},
+        )
+        self.assertEqual(rc, 0, cas_res)
+        self.assertTrue(cas_res["data"]["changed"])
+        note_file = self.desk / layout.TOPIC_DIRS["project"] / "cas-cn-note.md"
+        self.assertEqual(note_file.read_text(encoding="utf-8"), updated_cn_note)
+
+        self.assertEqual(self._ctl("employee", "retire", "--id", emp_id)[0], 0)
 
     def test_plugin_validate_and_cleanliness_contract(self) -> None:
         agy_bin = shutil.which("agy")

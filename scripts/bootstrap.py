@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import os
 import re
 import stat
@@ -16,13 +17,17 @@ import workbench as wb
 
 START_MARKER = "[AGY_SECRETARY_BOOTSTRAP]"
 END_MARKER = "[/AGY_SECRETARY_BOOTSTRAP]"
+EMPLOYEE_BOOTSTRAP_OPEN = "[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]"
+EMPLOYEE_BOOTSTRAP_CLOSE = "[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]"
 SKILL_START_MARKER = "<agy-secretary-skill>"
 SKILL_END_MARKER = "</agy-secretary-skill>"
 
 MAX_FIELD_CHARS = 120
 MAX_SNAPSHOT_CHARS = 8192
 MAX_TOPIC_READ_BYTES = 2048
+MAX_TOPIC_HASH_BYTES = 16384
 MAX_SKILL_READ_BYTES = 16384
+MAX_SWARM_DOC_READ_BYTES = 32768
 MAX_ROOTS = 8
 MAX_PROJECTS = 10
 MAX_EMPLOYEES = 10
@@ -32,7 +37,7 @@ TRUNCATED_NOTICE = "... (truncated; run view / notes list)"
 
 _TOPIC_ORDER = ("followup", "user", "project")
 _MARKER_RE = re.compile(
-    r"\[/?AGY_SECRETARY_BOOTSTRAP\]|</?agy-secretary(?:-skill)?>",
+    r"\[/?AGY_SECRETARY(?:_EMPLOYEE)?_BOOTSTRAP\]|</?agy-secretary(?:-skill)?>",
     re.IGNORECASE,
 )
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---(?:\r?\n|\Z)", re.DOTALL)
@@ -156,16 +161,24 @@ def _scan_topics(desk_fd: int) -> tuple[dict[str, int | None], list[tuple[str, l
                 counts[kind] = len(entries)
                 top_items: list[dict[str, Any]] = []
                 for mtime_ns, key, name in entries[:MAX_TOPICS_PER_KIND]:
+                    rev: str | None = None
                     try:
                         raw = _read_bounded_regular(
-                            name, dir_fd=folder, max_bytes=MAX_TOPIC_READ_BYTES, require_owner_single_link=True
+                            name, dir_fd=folder, max_bytes=MAX_TOPIC_HASH_BYTES + 1, require_owner_single_link=True
                         )
-                        raw_text = raw.decode("utf-8", errors="replace")
+                        if len(raw) <= MAX_TOPIC_HASH_BYTES:
+                            try:
+                                full_text = raw.decode("utf-8")
+                                if 1 <= len(full_text) <= 4096 and full_text.strip() and "\0" not in full_text:
+                                    rev = hashlib.sha256(raw).hexdigest()
+                            except UnicodeDecodeError:
+                                rev = None
+                        raw_text = raw[:MAX_TOPIC_READ_BYTES].decode("utf-8", errors="replace")
                         excerpt = sanitize_field(raw_text, limit=80)
                     except OSError:
                         excerpt = "(unreadable)"
                     date_str = datetime.fromtimestamp(mtime_ns / 1_000_000_000, tz=timezone.utc).strftime("%Y-%m-%d")
-                    top_items.append({"key": key, "date": date_str, "excerpt": excerpt})
+                    top_items.append({"key": key, "date": date_str, "rev": rev, "excerpt": excerpt})
                 if top_items:
                     sections.append((kind, top_items))
         except (OSError, ValueError):
@@ -310,8 +323,15 @@ def build_snapshot(
                 body_lines.append(f"  - {kind}: unavailable")
                 continue
             for item in items:
+                safe_key = sanitize_field(item["key"])
+                raw_rev = item.get("rev")
+                rev_or_dash = (
+                    raw_rev
+                    if safe_key == item["key"] and isinstance(raw_rev, str) and raw_rev
+                    else "-"
+                )
                 body_lines.append(
-                    f"  - {kind}/{sanitize_field(item['key'])} ({item['date']}): {item['excerpt']}"
+                    f"  - {kind}/{safe_key} ({item['date']} | rev={rev_or_dash}): {item['excerpt']}"
                 )
             total_k = topic_counts.get(kind)
             if isinstance(total_k, int) and total_k > MAX_TOPICS_PER_KIND:
@@ -373,3 +393,77 @@ def render_skill_block(plugin_root: str) -> str:
         return ""
     safe_body = neutralize_markers(stripped)
     return f"{SKILL_START_MARKER}\n{safe_body}\n{SKILL_END_MARKER}"
+
+
+def _read_safe_doc(path: str, *, max_bytes: int, strip_frontmatter: bool) -> str | None:
+    """Fail-open bounded read for static protocol docs; never truncates or follows symlinks."""
+    try:
+        raw = _read_bounded_regular(path, max_bytes=max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if strip_frontmatter:
+        text = _FRONTMATTER_RE.sub("", text, count=1)
+    stripped = text.strip()
+    if not stripped:
+        return None
+    return neutralize_markers(stripped)
+
+
+def render_employee_bootstrap(
+    plugin_root: str,
+    ctl_cmd: str,
+    *,
+    trigger: str,
+    home: str | None = None,
+) -> str:
+    """Render fail-open employee cold-start/compaction bootstrap with preloaded /swarm protocols."""
+    home_dir = home if isinstance(home, str) and home else os.path.expanduser("~")
+    specs = [
+        (
+            "employee.md",
+            os.path.join(plugin_root, "skills", "secretary", "references", "employee.md"),
+            MAX_SKILL_READ_BYTES,
+            False,
+        ),
+        (
+            "native_swarm/SKILL.md",
+            os.path.join(home_dir, ".gemini", "antigravity-cli", "builtin", "skills", "native_swarm", "SKILL.md"),
+            MAX_SWARM_DOC_READ_BYTES,
+            True,
+        ),
+        (
+            "swarm-addon.md",
+            os.path.join(home_dir, ".gemini", "config", "plugins", "agy-fleet", "rules", "swarm-addon.md"),
+            MAX_SWARM_DOC_READ_BYTES,
+            True,
+        ),
+    ]
+    loaded_ids: list[str] = []
+    sections: list[str] = []
+    for doc_id, doc_path, limit, strip_fm in specs:
+        content = _read_safe_doc(doc_path, max_bytes=limit, strip_frontmatter=strip_fm)
+        if content:
+            loaded_ids.append(doc_id)
+            sections.append(f"### {doc_id}\n{content}")
+
+    preloaded_str = ",".join(loaded_ids) if loaded_ids else "none"
+    safe_ctl = sanitize_field(ctl_cmd, limit=512)
+    lines = [
+        EMPLOYEE_BOOTSTRAP_OPEN,
+        f"trigger: {sanitize_field(trigger)}",
+        f"ctl: {safe_ctl}",
+        "mode: mandatory-swarm-coordinator",
+        f"preloaded: {preloaded_str}",
+        "## 员工强制 /swarm 协调模式启动指令",
+        "- 禁止重读上方 `preloaded` 已预加载的规程文件；仅当缺失某规程时才按需读取。",
+        f"- 首轮立即直接执行 `{safe_ctl} mail claim`（若已预加载 `swarm-addon.md` 且未收到 `[AGY_FLEET_SWARM_BOOTSTRAP]` 则同轮并行跑角色摘要）。",
+        "- 强制按 `/swarm` 协调模式以 Swarm Coordinator 身份拆解并派发任务，严禁单 Agent 直接代劳。",
+    ]
+    if sections:
+        lines.append("")
+        lines.extend(sections)
+    lines.append(EMPLOYEE_BOOTSTRAP_CLOSE)
+    return "\n".join(lines)

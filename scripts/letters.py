@@ -219,6 +219,100 @@ def _next_seq(state: dict[str, Any]) -> int:
     return max((m["seq"] for m in state["messages"].values() if type(m.get("seq")) is int), default=0) + 1
 
 
+def validate_secretary_send(
+    text: str,
+    *,
+    grant: str | None = None,
+    idempotency_key: str | None = None,
+) -> None:
+    """Validate text, grant, and idempotency_key for a secretary-to-employee letter."""
+    if not _valid_text(text):
+        raise ValueError("Expected nonblank message text of at most 65536 characters without NUL")
+    if grant is not None and not _valid_text(grant):
+        raise ValueError("Expected grant to be a nonblank string of at most 65536 characters without NUL")
+    if idempotency_key is not None and not _valid_idempotency_key(idempotency_key):
+        raise ValueError("Expected nonblank idempotency_key of at most 128 characters without NUL")
+
+
+def _append_message(
+    state: dict[str, Any],
+    *,
+    sender: str,
+    target: str,
+    gen: str,
+    text: str,
+    grant: str | None = None,
+    idempotency_key: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    if idempotency_key is not None:
+        for existing in state["messages"].values():
+            if (existing.get("sender") == sender and existing.get("to") == target
+                    and existing.get("generation") == gen
+                    and existing.get("idempotencyKey") == idempotency_key):
+                if existing.get("text") == text and existing.get("grant") == grant:
+                    return _receipt(existing, duplicate=True)
+                raise ValueError("Idempotency key conflict with different payload")
+    else:
+        for existing in state["messages"].values():
+            if (wb.is_message_deliverable(existing)
+                    and existing.get("sender") == sender and existing.get("to") == target
+                    and existing.get("generation") == gen
+                    and existing.get("text") == text and existing.get("grant") == grant):
+                return _receipt(existing, duplicate=True)
+
+    msg_id = "msg-" + secrets.token_hex(16)
+    if msg_id in state["messages"]:
+        raise ValueError("Duplicate generated message id")
+    ts = time.time() if now is None else now
+    record: dict[str, Any] = {
+        "id": msg_id,
+        "seq": _next_seq(state),
+        "sender": sender,
+        "to": target,
+        "generation": gen,
+        "text": text,
+        "createdAt": ts,
+        "notifiedAt": None,
+        "claimedAt": None,
+        "returnedAt": None,
+    }
+    if grant is not None:
+        record["grant"] = grant
+    if idempotency_key is not None:
+        record["idempotencyKey"] = idempotency_key
+    state["messages"][msg_id] = record
+    return _receipt(record, duplicate=False)
+
+
+def apply_secretary_send(
+    state: dict[str, Any],
+    *,
+    to: str,
+    text: str,
+    grant: str | None = None,
+    idempotency_key: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Validate and append a secretary-to-employee letter in-place."""
+    validate_secretary_send(text=text, grant=grant, idempotency_key=idempotency_key)
+    if not _is_hex64(to):
+        raise ValueError("Expected a 64-hex employee id as recipient")
+    tree = state["trees"].get(to)
+    if not employees.registered(tree):
+        raise ValueError("Unknown or inactive employee recipient")
+    return _append_message(
+        state,
+        sender=_SECRETARY,
+        target=to,
+        gen=tree["generation"],
+        text=text,
+        grant=grant,
+        idempotency_key=idempotency_key,
+        now=now,
+    )
+
+
 def send(
     root: str,
     *,
@@ -232,18 +326,16 @@ def send(
 ) -> dict[str, Any]:
     """Send a letter between secretary and a registered employee."""
     caller = detect_caller_env(env)
-    if not _valid_text(text):
-        raise ValueError("Expected nonblank message text of at most 65536 characters without NUL")
-    if idempotency_key is not None and not _valid_idempotency_key(idempotency_key):
-        raise ValueError("Expected nonblank idempotency_key of at most 128 characters without NUL")
-
     is_secretary = caller["role"] == _SECRETARY
     if is_secretary:
+        validate_secretary_send(text=text, grant=grant, idempotency_key=idempotency_key)
         if not _is_hex64(to):
             raise ValueError("Expected a 64-hex employee id as recipient")
-        if grant is not None and not _valid_text(grant):
-            raise ValueError("Expected grant to be a nonblank string of at most 65536 characters without NUL")
     else:
+        if not _valid_text(text):
+            raise ValueError("Expected nonblank message text of at most 65536 characters without NUL")
+        if idempotency_key is not None and not _valid_idempotency_key(idempotency_key):
+            raise ValueError("Expected nonblank idempotency_key of at most 128 characters without NUL")
         if to is not None and to != _SECRETARY:
             raise ValueError("Employees can only send mail to secretary")
         if grant is not None:
@@ -259,48 +351,23 @@ def send(
             if not employees.registered(tree):
                 raise ValueError("Unknown or inactive employee recipient")
             employees.check_location(root, tree)
-            sender, target, gen = _SECRETARY, to, tree["generation"]
-        else:
-            tree = verify_employee(root, state, caller, cwd=cwd, conversation_id=cid)
-            sender, target, gen = caller["id"], _SECRETARY, tree["generation"]
-
-        if idempotency_key is not None:
-            for existing in state["messages"].values():
-                if (existing.get("sender") == sender and existing.get("to") == target
-                        and existing.get("generation") == gen
-                        and existing.get("idempotencyKey") == idempotency_key):
-                    if existing.get("text") == text and existing.get("grant") == grant:
-                        return _receipt(existing, duplicate=True)
-                    raise ValueError("Idempotency key conflict with different payload")
-        else:
-            for existing in state["messages"].values():
-                if (wb.is_message_deliverable(existing)
-                        and existing.get("sender") == sender and existing.get("to") == target
-                        and existing.get("generation") == gen
-                        and existing.get("text") == text and existing.get("grant") == grant):
-                    return _receipt(existing, duplicate=True)
-
-        msg_id = "msg-" + secrets.token_hex(16)
-        if msg_id in state["messages"]:
-            raise ValueError("Duplicate generated message id")
-        record: dict[str, Any] = {
-            "id": msg_id,
-            "seq": _next_seq(state),
-            "sender": sender,
-            "to": target,
-            "generation": gen,
-            "text": text,
-            "createdAt": time.time(),
-            "notifiedAt": None,
-            "claimedAt": None,
-            "returnedAt": None,
-        }
-        if grant is not None:
-            record["grant"] = grant
-        if idempotency_key is not None:
-            record["idempotencyKey"] = idempotency_key
-        state["messages"][msg_id] = record
-        return _receipt(record, duplicate=False)
+            return apply_secretary_send(
+                state,
+                to=to,
+                text=text,
+                grant=grant,
+                idempotency_key=idempotency_key,
+            )
+        tree = verify_employee(root, state, caller, cwd=cwd, conversation_id=cid)
+        return _append_message(
+            state,
+            sender=caller["id"],
+            target=_SECRETARY,
+            gen=tree["generation"],
+            text=text,
+            grant=None,
+            idempotency_key=idempotency_key,
+        )
 
     return _mutate(root, deliver)
 
@@ -374,6 +441,54 @@ def wake(
         return _mark_unnotified(state, target_actor, generation=gen)
 
     return _mutate(root, mark, publish=False)
+
+
+def bind_and_wake(
+    root: str,
+    emp_id: str,
+    generation: str,
+    cwd: str,
+    conversation_id: str,
+) -> dict[str, Any]:
+    """Atomically bind an employee coordinator CID (if unbound) and mark unnotified letters."""
+    if not _is_hex64(emp_id):
+        raise ValueError("Expected a 64-hex employee id")
+    if not _is_hex32(generation):
+        raise ValueError("Expected a 32-hex employee generation")
+    if not (isinstance(cwd, str) and bool(cwd.strip()) and "\0" not in cwd and os.path.isabs(cwd)):
+        raise ValueError("Expected an absolute cwd")
+    if not (isinstance(conversation_id, str) and bool(conversation_id.strip()) and "\0" not in conversation_id):
+        raise ValueError("Expected a non-empty conversation_id")
+
+    try:
+        with wb.documents(root) as (_, _, state):
+            try:
+                _, existing = employees.check_bind_target(
+                    root, state, emp_id, generation, cwd, conversation_id
+                )
+            except PermissionError as exc:
+                raise _Denied(exc) from None
+            has_unnotified = any(
+                m.get("notifiedAt") is None
+                for m in pending_messages(state, emp_id, generation=generation)
+            )
+            if existing == conversation_id and not has_unnotified:
+                return {"bound": False, "wake": False, "count": 0}
+    except _Denied as exc:
+        raise exc.args[0] from None
+
+    def apply(state: dict[str, Any]) -> dict[str, Any]:
+        tree, existing = employees.check_bind_target(
+            root, state, emp_id, generation, cwd, conversation_id
+        )
+        bound = False
+        if existing is None:
+            tree["coordinatorConversationId"] = conversation_id
+            bound = True
+        wake_res = _mark_unnotified(state, emp_id, generation=generation)
+        return {"bound": bound, "wake": wake_res["wake"], "count": wake_res["count"]}
+
+    return _mutate(root, apply, publish=False)
 
 
 def claim(

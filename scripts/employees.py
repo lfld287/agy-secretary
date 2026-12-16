@@ -174,6 +174,17 @@ def _resolve_agy_bin(agy_bin: str | None) -> str:
     return resolved
 
 
+def expand_agy_args(agy_args: list[str] | tuple[str, ...] | None, *, auto: bool = False) -> list[str]:
+    """Validate extra agy arguments and optionally append `--mode auto`."""
+    extra = list(agy_args or ())
+    _require(all(_nonempty(arg) for arg in extra), "Expected non-empty agy_args without NUL")
+    if auto:
+        if any(arg == "--mode" or arg.startswith("--mode=") for arg in extra):
+            raise ValueError("Cannot combine --auto with an explicit --mode argument")
+        extra.extend(("--mode", "auto"))
+    return extra
+
+
 def _merge_settings_args(worktree_path: str, extra_agy_args: list[str]) -> list[str]:
     trusted_paths: list[str] = [os.path.realpath(worktree_path)]
     normalized: list[str] = []
@@ -255,10 +266,12 @@ def _build_argv(canonical_root: str, worktree_path: str, emp_id: str, generation
     merged_agy_args = _merge_settings_args(worktree_path, extra_agy_args)
     prompt = (
         "请显式进入 /swarm 协调模式（`agy -i` 会吞掉裸开头的 `/swarm`，故本提示词不得以 `/` 开头）："
-        f"请先阅读 {json.dumps(str(employee_doc))}（员工信箱与授权规程）"
-        f"及 {json.dumps(str(native_swarm_skill))}"
-        f"（若 {json.dumps(str(swarm_addon))} 存在也请一并阅读）。"
-        f"随后立即运行 `python3 -B {shlex.quote(str(ctl_script))} mail claim` 领取你的初始任务。"
+        "若上下文已包含 Hook 预注入块 `[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]`，请直接跳过重读其中已预加载的规程文档，"
+        f"首轮立即并行运行 `python3 -B {shlex.quote(str(ctl_script))} mail claim` 领取你的初始任务"
+        "（若需要角色摘要且上下文缺少 `[AGY_FLEET_SWARM_BOOTSTRAP]`，则在同轮并行查询角色摘要）；"
+        f"仅在缺少该预注入块时，再按路径回退阅读 {json.dumps(str(employee_doc))}（员工信箱与授权规程）、"
+        f"{json.dumps(str(native_swarm_skill))}"
+        f"（若 {json.dumps(str(swarm_addon))} 存在也请一并阅读），并立即执行上述 `mail claim` 命令。"
         "请严格作为 Swarm Coordinator，使用 `swarm` 工具（`title`、`add` 等）将所有技术调查、代码修改、测试与核验派发给 Swarm 成员执行，"
         "绝不退化为单 Agent 直接代劳，并严格遵守当前信件顶层 `grant` 授权边界。"
     )
@@ -277,19 +290,80 @@ def _build_argv(canonical_root: str, worktree_path: str, emp_id: str, generation
     return argv
 
 
-def _retire_in_state(state: dict[str, Any], emp_id: str) -> dict[str, Any]:
+def _retire_in_state(state: dict[str, Any], emp_id: str, *, now: float | None = None) -> dict[str, Any]:
     tree = state["trees"].get(emp_id)
     _require(registered(tree) and tree.get("id") == emp_id and _is_hex32(tree.get("generation")),
              "Unknown or invalid employee registration")
-    now = time.time()
+    ts = time.time() if now is None else now
     returned = []
     for msg in state["messages"].values():
         if (msg.get("to") == emp_id and msg.get("generation") == tree["generation"]
                 and wb.is_message_deliverable(msg)):
-            msg["returnedAt"] = now
+            msg["returnedAt"] = ts
             returned.append({"id": msg.get("id"), "text": msg.get("text")})
-    tree.update(status="retired", retiredAt=now)
+    tree.update(status="retired", retiredAt=ts)
     return {"id": emp_id, "retired": True, "returned": returned}
+
+
+def apply_register(
+    state: dict[str, Any],
+    root: str,
+    path: str,
+    *,
+    source_repo: str | None = None,
+    ref: str | None = None,
+    sha: str | None = None,
+    replace: str | None = None,
+    agy_args: list[str] | tuple[str, ...] | None = None,
+    agy_bin: str | None = None,
+    auto: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Validate and register an employee worktree in-place within an active workbench state."""
+    labels = {k: v for k, v in (("sourceRepo", source_repo), ("ref", ref), ("sha", sha)) if v is not None}
+    _require(all(_nonempty(v) for v in labels.values()), "Expected nonblank employee labels")
+    _require(replace is None or _is_hex64(replace), "Expected a 64-hex employee id for replace")
+    extra_agy_args = expand_agy_args(agy_args, auto=auto)
+    abs_agy_bin = _resolve_agy_bin(agy_bin)
+    croot = _canonical_root(root)
+
+    canonical, rel, dev, ino = _inspect_dir(root, path)
+    trees = state["trees"]
+    current: list[str] = []
+    for key, tree in trees.items():
+        if not registered(tree):
+            continue
+        if tree.get("path") == canonical:
+            current.append(key)
+        elif tree.get("dev") == dev and tree.get("ino") == ino:
+            raise ValueError("Directory already registered under another path")
+        elif isinstance(tree.get("path"), str) and os.path.isdir(tree["path"]):
+            _require(not os.path.samefile(tree["path"], canonical),
+                     "Directory already registered under another path")
+    _require(current == ([] if replace is None else [replace]),
+             "Registration changed; replace must match the current id at this directory")
+    if replace is not None:
+        check_location(root, trees[replace])
+        _retire_in_state(state, replace, now=now)
+    emp_id, generation = secrets.token_hex(32), secrets.token_hex(16)
+    _require(emp_id not in trees, "Duplicate generated employee id")
+    argv = _build_argv(croot, canonical, emp_id, generation, abs_agy_bin, extra_agy_args)
+    _require(_inspect_dir(root, canonical) == (canonical, rel, dev, ino),
+             "Employee directory changed during registration")
+    ts = time.time() if now is None else now
+    trees[emp_id] = {
+        "id": emp_id,
+        "generation": generation,
+        "path": canonical,
+        "relPath": rel,
+        "dev": dev,
+        "ino": ino,
+        "status": "registered",
+        "registeredAt": ts,
+        "coordinatorConversationId": None,
+        **labels,
+    }
+    return {"id": emp_id, "cwd": canonical, "argv": argv}
 
 
 def register(
@@ -302,55 +376,31 @@ def register(
     replace: str | None = None,
     agy_args: list[str] | tuple[str, ...] | None = None,
     agy_bin: str | None = None,
+    auto: bool = False,
 ) -> dict[str, Any]:
     """Register an employee worktree and return direct-exec launch arguments."""
     require_secretary(root)
     labels = {k: v for k, v in (("sourceRepo", source_repo), ("ref", ref), ("sha", sha)) if v is not None}
     _require(all(_nonempty(v) for v in labels.values()), "Expected nonblank employee labels")
     _require(replace is None or _is_hex64(replace), "Expected a 64-hex employee id for replace")
-    extra_agy_args = list(agy_args or ())
-    _require(all(_nonempty(arg) for arg in extra_agy_args), "Expected non-empty agy_args without NUL")
+    extra_agy_args = expand_agy_args(agy_args, auto=auto)
     abs_agy_bin = _resolve_agy_bin(agy_bin)
-    croot = _canonical_root(root)
+    _canonical_root(root)
 
     def issue(state: dict[str, Any]) -> dict[str, Any]:
         wb.check_secretary_session(state)
-        canonical, rel, dev, ino = _inspect_dir(root, path)
-        trees = state["trees"]
-        current: list[str] = []
-        for key, tree in trees.items():
-            if not registered(tree):
-                continue
-            if tree.get("path") == canonical:
-                current.append(key)
-            elif tree.get("dev") == dev and tree.get("ino") == ino:
-                raise ValueError("Directory already registered under another path")
-            elif isinstance(tree.get("path"), str) and os.path.isdir(tree["path"]):
-                _require(not os.path.samefile(tree["path"], canonical),
-                         "Directory already registered under another path")
-        _require(current == ([] if replace is None else [replace]),
-                 "Registration changed; replace must match the current id at this directory")
-        if replace is not None:
-            check_location(root, trees[replace])
-            _retire_in_state(state, replace)
-        emp_id, generation = secrets.token_hex(32), secrets.token_hex(16)
-        _require(emp_id not in trees, "Duplicate generated employee id")
-        argv = _build_argv(croot, canonical, emp_id, generation, abs_agy_bin, extra_agy_args)
-        _require(_inspect_dir(root, canonical) == (canonical, rel, dev, ino),
-                 "Employee directory changed during registration")
-        trees[emp_id] = {
-            "id": emp_id,
-            "generation": generation,
-            "path": canonical,
-            "relPath": rel,
-            "dev": dev,
-            "ino": ino,
-            "status": "registered",
-            "registeredAt": time.time(),
-            "coordinatorConversationId": None,
-            **labels,
-        }
-        return {"id": emp_id, "cwd": canonical, "argv": argv}
+        return apply_register(
+            state,
+            root,
+            path,
+            source_repo=source_repo,
+            ref=ref,
+            sha=sha,
+            replace=replace,
+            agy_args=extra_agy_args,
+            agy_bin=abs_agy_bin,
+            auto=False,
+        )
 
     return wb.mutate(root, issue)
 
@@ -362,7 +412,7 @@ def retire(root: str, emp_id: str) -> dict[str, Any]:
     return wb.mutate(root, lambda state: (wb.check_secretary_session(state), _retire_in_state(state, emp_id))[1])
 
 
-def _check_bind_target(
+def check_bind_target(
     root: str,
     state: dict[str, Any],
     emp_id: str,
@@ -387,6 +437,9 @@ def _check_bind_target(
     return tree, existing
 
 
+_check_bind_target = check_bind_target
+
+
 def bind_coordinator(
     root: str,
     emp_id: str,
@@ -403,7 +456,7 @@ def bind_coordinator(
     try:
         with wb.documents(root) as (_, _, state):
             try:
-                _, existing = _check_bind_target(root, state, emp_id, generation, cwd, conversation_id)
+                _, existing = check_bind_target(root, state, emp_id, generation, cwd, conversation_id)
             except PermissionError as exc:
                 raise _Denied(exc) from None
             if existing == conversation_id:
@@ -412,7 +465,7 @@ def bind_coordinator(
         raise exc.args[0] from None
 
     def bind(state: dict[str, Any]) -> dict[str, Any]:
-        tree, existing = _check_bind_target(root, state, emp_id, generation, cwd, conversation_id)
+        tree, existing = check_bind_target(root, state, emp_id, generation, cwd, conversation_id)
         if existing is None:
             tree["coordinatorConversationId"] = conversation_id
             return {"id": emp_id, "conversationId": conversation_id, "bound": True}

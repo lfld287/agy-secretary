@@ -56,9 +56,9 @@ def _step_count(p: dict[str, Any]) -> int | None:
     return None
 
 
-def _session_file_path(p: dict[str, Any]) -> str | None:
+def _session_file_path(p: dict[str, Any], filename: str = "secretary_session.json") -> str | None:
     art = p.get("artifactDirectoryPath")
-    return os.path.join(art, "scratch", "secretary_session.json") if isinstance(art, str) and os.path.isabs(art) and "\0" not in art else None
+    return os.path.join(art, "scratch", filename) if isinstance(art, str) and os.path.isabs(art) and "\0" not in art else None
 
 
 def _read_session_map(session_path: str | None) -> dict[str, Any]:
@@ -125,7 +125,7 @@ def _safe_display_path(value: str) -> str:
     import re
 
     out = re.sub(
-        r"\[/?AGY_SECRETARY_BOOTSTRAP\]|</?agy-secretary(?:-skill)?>",
+        r"\[/?AGY_SECRETARY(?:_EMPLOYEE)?_BOOTSTRAP\]|</?agy-secretary(?:-skill)?>",
         lambda m: f"{m.group(0)[:-1]}:escaped{m.group(0)[-1]}",
         value,
         flags=re.IGNORECASE,
@@ -195,12 +195,32 @@ def _handle_employee(event: str, payload: dict[str, Any], env: dict[str, str]) -
             return {}
         root, emp_id, gen = caller["root"], caller["id"], caller["generation"]
         if event == "PreInvocation":
-            employees.bind_coordinator(root, emp_id, gen, cwd, conv_id)
-            res = letters.wake(root, env=env, cwd=cwd, conversation_id=conv_id)
+            res = letters.bind_and_wake(root, emp_id, gen, cwd, conv_id)
+            steps = _step_count(payload)
+            emp_session_path = _session_file_path(payload, "employee_session.json")
+            prev_entry = _read_session_map(emp_session_path).get(conv_id) if emp_session_path else None
+            prev_max = (
+                prev_entry.get("maxObservedSteps")
+                if isinstance(prev_entry, dict)
+                and type(prev_entry.get("maxObservedSteps")) is int
+                and prev_entry.get("maxObservedSteps") >= 0
+                else None
+            )
+            compacted = prev_max is not None and steps is not None and steps < prev_max
+            if emp_session_path and steps is not None and (prev_max is None or compacted or steps > prev_max):
+                _update_local_session(emp_session_path, conv_id, {"maxObservedSteps": steps})
+
+            parts: list[str] = []
+            if res.get("bound") or compacted:
+                bootstrap = _load_bootstrap()
+                trigger = "compaction" if compacted else "bind"
+                boot_block = bootstrap.render_employee_bootstrap(_PLUGIN_ROOT, _ctl_cmd(), trigger=trigger)
+                if boot_block:
+                    parts.append(boot_block)
             if res.get("wake"):
                 n = int(res.get("count", 1))
-                return _inject(f"[agy-secretary] 信箱有 {n} 封待领新信件，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
-            return {}
+                parts.append(f"[agy-secretary] 信箱有 {n} 封待领新信件，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
+            return _inject("\n\n".join(parts)) if parts else {}
         if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and _not_continuing(payload):
             state = wb.load(root)
             letters.verify_employee(root, state, caller, cwd=cwd, conversation_id=conv_id)
@@ -302,7 +322,7 @@ def _handle_secretary_cmd(
             return _inject(
                 f"[agy-secretary] 已进入 `/secretary pause` 落盘收尾（工作台：{_safe_display_path(target)}；命令：`{_ctl_cmd()}`），但当前环境缺少 `artifactDirectoryPath`，无法自动停机：\n"
                 f"1. 请先将尚未落盘的进展（`project`）、决定/偏好（`user`）、待办（`followup`）及已核实快照择要写入工作台（无新增则跳过；{pending_note}）；\n"
-                "2. 严格禁止调用 `mail claim`、派工（`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起 `mail watch` 或开启新任务；\n"
+                "2. 严格禁止调用 `mail claim`、派工（`employee launch`/`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起 `mail watch` 或开启新任务；\n"
                 "3. 落盘完成后请手动执行 `/secretary off` 以退出秘书模式并终止后台监听。"
             )
 
@@ -313,7 +333,7 @@ def _handle_secretary_cmd(
             f"[agy-secretary] 已进入 `/secretary pause` 落盘收尾阶段（工作台：{_safe_display_path(target)}；命令：`{_ctl_cmd()}`；工作台仍保持活跃以完成本轮落盘，本轮结束时 Hook 将自动退出秘书模式并终止后台监听）：\n"
             "1. 立刻将当前上下文中尚未落盘的重要进展（`project`）、用户决定/偏好（`user`）、待办/承诺（`followup`）及已核实但未记录的 project/PR 快照择要合并写入工作台（无新增内容则跳过写入；如 `viewsStale` 可 `render`）；\n"
             f"2. 严格禁止调用 `mail claim`（{pending_note}）；\n"
-            "3. 严格禁止派工（`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起后台 `mail watch` 或开启新调查/新任务；\n"
+            "3. 严格禁止派工（`employee launch`/`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起后台 `mail watch` 或开启新调查/新任务；\n"
             "4. 完成后向用户简明汇报：已落盘清单（或说明无需新增落盘）、待领回信数（若有）与在途员工继续运行状态，并明确告知「本轮结束后将自动停止秘书处理，可安全清空上下文」。"
         )
 

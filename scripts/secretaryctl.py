@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from typing import Any, NoReturn
 
@@ -12,7 +13,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import desk_ops, employees, layout, letters, notes, watcher, workbench as wb  # noqa: E401
+import desk_ops, employees, launcher, layout, letters, notes, watcher, workbench as wb  # noqa: E401
 
 _CID_ENV = "ANTIGRAVITY_CONVERSATION_ID"
 _ROOT_CID_ENV = "ANTIGRAVITY_ROOT_CONVERSATION_ID"
@@ -24,8 +25,43 @@ class _UsageError(Exception):
 
 
 class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+    @staticmethod
+    def _redact_extra_token(token: str) -> str:
+        if token.startswith("-"):
+            if "=" in token:
+                return f"{token.split('=', 1)[0]}=[redacted]"
+            return token
+        return "[redacted]"
+
+    def parse_args(
+        self,
+        args: Any = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> argparse.Namespace:
+        parsed, extras = self.parse_known_args(args, namespace)
+        if extras:
+            redacted = [self._redact_extra_token(token) for token in extras]
+            self.error(f"unrecognized arguments: {' '.join(redacted)}")
+        return parsed
+
     def error(self, message: str) -> NoReturn:
-        raise _UsageError(message)
+        redacted = re.sub(
+            r"ignored explicit argument .*",
+            "ignored explicit argument '[redacted]'",
+            message,
+            flags=re.DOTALL,
+        )
+        redacted = re.sub(
+            r"(?<![A-Za-z0-9_-])(--?[A-Za-z0-9][A-Za-z0-9_-]*)=.*?(?=\s+--?[A-Za-z0-9]|\s+\[redacted\]|$)",
+            r"\1=[redacted]",
+            redacted,
+            flags=re.DOTALL,
+        )
+        raise _UsageError(redacted)
 
     def exit(self, status: int = 0, message: str | None = None) -> NoReturn:
         if status != 0:
@@ -193,7 +229,35 @@ def _cmd_notes_write(a: argparse.Namespace) -> dict[str, Any]:
 def _cmd_employee_register(a: argparse.Namespace) -> dict[str, Any]:
     root = _resolve_root(getattr(a, "workbench", None), allow_employee=False)
     return employees.register(
-        root, a.path, source_repo=a.source_repo, ref=a.ref, sha=a.sha, replace=a.replace, agy_args=a.agy_arg or None,
+        root, a.path, source_repo=a.source_repo, ref=a.ref, sha=a.sha, replace=a.replace,
+        agy_args=a.agy_arg or None, auto=a.auto,
+    )
+
+
+def _cmd_employee_launch(a: argparse.Namespace) -> dict[str, Any]:
+    if a.repo is not None and a.sha is None:
+        raise _UsageError("--repo requires --sha")
+    if a.repo is not None and a.replace is not None:
+        raise _UsageError("--repo cannot be combined with --replace")
+    if a.text_file == "-" and a.grant_file == "-":
+        raise _UsageError("Cannot read both --text-file and --grant-file from stdin")
+    root = _resolve_root(getattr(a, "workbench", None), allow_employee=False)
+    text = _read_text(a.text, a.text_file)
+    grant = _read_text(a.grant, a.grant_file) if (a.grant is not None or a.grant_file is not None) else None
+    return launcher.launch(
+        root,
+        a.path,
+        text=text,
+        repo=a.repo,
+        sha=a.sha,
+        source_repo=a.source_repo,
+        ref=a.ref,
+        replace=a.replace,
+        agy_args=a.agy_arg or None,
+        auto=a.auto,
+        rex_session=a.rex_session,
+        grant=grant,
+        idempotency_key=a.idempotency_key,
     )
 
 
@@ -282,8 +346,22 @@ def _build_parser() -> _Parser:
     p_ereg.add_argument("--path", required=True)
     for flag in ("--source-repo", "--ref", "--sha", "--replace"):
         p_ereg.add_argument(flag)
+    p_ereg.add_argument("--auto", action="store_true")
     p_ereg.add_argument("--agy-arg", action="append", default=[])
     p_ereg.set_defaults(handler=_cmd_employee_register)
+    p_elaunch = emp.add_parser("launch", parents=[wb_opt])
+    p_elaunch.add_argument("--path", required=True)
+    for flag in ("--repo", "--sha", "--source-repo", "--ref", "--replace", "--rex-session", "--idempotency-key"):
+        p_elaunch.add_argument(flag)
+    p_elaunch.add_argument("--auto", action="store_true")
+    p_elaunch.add_argument("--agy-arg", action="append", default=[])
+    ltext = p_elaunch.add_mutually_exclusive_group(required=True)
+    ltext.add_argument("--text")
+    ltext.add_argument("--text-file")
+    lgrant = p_elaunch.add_mutually_exclusive_group()
+    lgrant.add_argument("--grant")
+    lgrant.add_argument("--grant-file")
+    p_elaunch.set_defaults(handler=_cmd_employee_launch)
     p_eret = emp.add_parser("retire", parents=[wb_opt])
     p_eret.add_argument("--id", required=True)
     p_eret.set_defaults(handler=_cmd_employee_retire)

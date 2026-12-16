@@ -1,10 +1,13 @@
 # 员工信箱操作规程
 
-本文件仅供秘书通过 `employee register` 与 Rex 启动的 AGY 员工读取；普通会话不使用。员工启动即进入强制 `/swarm` 协调模式，始终留在启动目录内工作，绝不调用 `/secretary`，严禁直接修改工作台账本（`.secretary/`、生成页或主题原件）。
+本文件仅供秘书通过 `employee launch`（或 `employee register` 与 Rex）启动的 AGY 员工读取；普通会话不使用。员工启动即进入强制 `/swarm` 协调模式，始终留在启动目录内工作，绝不调用 `/secretary`，严禁直接修改工作台账本（`.secretary/`、生成页或主题原件）。
 
 ## 1. 启动、强制 `/swarm` 协调模式与领信
 
-启动后即以 Swarm Coordinator 身份进入强制 `/swarm` 协调模式：首轮必读本文件与 `~/.gemini/antigravity-cli/builtin/skills/native_swarm/SKILL.md`（若 `~/.gemini/config/plugins/agy-fleet/rules/swarm-addon.md` 存在则同时读取），随后立即执行 `mail claim` 领取本次派工正文（`<ctl>` 为本文件向上三级目录下的 `scripts/secretaryctl.py` 绝对路径）：
+启动后即以 Swarm Coordinator 身份进入强制 `/swarm` 协调模式：
+
+- **预注入短路**：若 Hook 已预注入员工启动规程（列出已预加载文档），直接跳过重读已预加载文件，首轮立即执行 `mail claim`（如需角色摘要且未收到 `[AGY_FLEET_SWARM_BOOTSTRAP]` 则同轮并行获取），随后直接进入 `/swarm` 协调推进。
+- **无预注入兜底**：仅在缺少 Hook 预注入时，首轮手动读取本文件与 `~/.gemini/antigravity-cli/builtin/skills/native_swarm/SKILL.md`（若 `~/.gemini/config/plugins/agy-fleet/rules/swarm-addon.md` 存在则同时读取），随后立即执行 `mail claim` 领取本次派工正文（`<ctl>` 为本文件向上三级目录下的 `scripts/secretaryctl.py` 绝对路径）：
 
 ```bash
 python3 -B <ctl绝对路径> mail claim

@@ -430,6 +430,55 @@ class TestEmployees(unittest.TestCase):
             proc.wait(timeout=5)
             proc.stdout.close()
 
+    def test_expand_agy_args_and_register_auto_flag(self):
+        self.assertEqual(employees.expand_agy_args(None), [])
+        self.assertEqual(employees.expand_agy_args(["--add-dir", "/tmp"]), ["--add-dir", "/tmp"])
+        self.assertEqual(employees.expand_agy_args(["--add-dir", "/tmp"], auto=True), ["--add-dir", "/tmp", "--mode", "auto"])
+
+        for conflict in (["--mode", "auto"], ["--mode", "manual"], ["--mode=auto"], ["--add-dir", "/tmp", "--mode=manual"]):
+            with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, "--mode"):
+                employees.expand_agy_args(conflict, auto=True)
+            with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, "--mode"):
+                employees.register(self.root, str(self.wt), agy_args=conflict, auto=True)
+
+        res = employees.register(self.root, str(self.wt), auto=True)
+        self.assertEqual(res["argv"][-4:-2], ["--mode", "auto"])
+
+    def test_apply_register_and_bootstrap_shortcut_prompt(self):
+        state = {
+            "schemaVersion": layout.SCHEMA_VERSION,
+            "projects": {},
+            "prs": {},
+            "trees": {},
+            "messages": {},
+            "secretarySession": None,
+        }
+        res = employees.apply_register(
+            state,
+            self.root,
+            str(self.wt),
+            source_repo="org/app",
+            ref="main",
+            sha="deadbeef",
+            auto=True,
+            now=123.5,
+        )
+        emp_id = res["id"]
+        self.assertRegex(emp_id, r"^[0-9a-f]{64}$")
+        self.assertEqual(state["trees"][emp_id]["registeredAt"], 123.5)
+        self.assertEqual(state["trees"][emp_id]["sourceRepo"], "org/app")
+        self.assertEqual(res["argv"][-4:-2], ["--mode", "auto"])
+        prompt = res["argv"][-1]
+        self.assertIn("/swarm", prompt)
+        self.assertFalse(prompt.lstrip().startswith("/"))
+        self.assertIn("[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]", prompt)
+        self.assertIn("[AGY_FLEET_SWARM_BOOTSTRAP]", prompt)
+        self.assertNotIn("[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]", prompt)
+        self.assertNotIn("[/AGY_FLEET_SWARM_BOOTSTRAP]", prompt)
+        self.assertIn("mail claim", prompt)
+        self.assertTrue(callable(employees.check_bind_target))
+        self.assertIs(employees._check_bind_target, employees.check_bind_target)
+
 
 if __name__ == "__main__":
     unittest.main()

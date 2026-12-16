@@ -321,6 +321,90 @@ class TestLetters(unittest.TestCase):
         self.assertEqual(winners, [{"wake": True, "count": 2}])
         self.assertEqual(results.count({"wake": False, "count": 0}), 5)
 
+    def test_apply_secretary_send_and_validation(self):
+        letters.validate_secretary_send(text="hello", grant="read only", idempotency_key="k-1")
+        for bad in ("", "   ", "bad\0text"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                letters.validate_secretary_send(text=bad)
+        with self.assertRaises(ValueError):
+            letters.validate_secretary_send(text="ok", grant="   ")
+        with self.assertRaises(ValueError):
+            letters.validate_secretary_send(text="ok", idempotency_key="x" * 129)
+
+        state = wb.load(self.root)
+        r1 = letters.apply_secretary_send(
+            state, to=self.emp_id, text="task", grant="grant-1", idempotency_key="idem-1", now=42.0,
+        )
+        self.assertFalse(r1["duplicate"])
+        self.assertEqual(r1["createdAt"], 42.0)
+        self.assertEqual(r1["to"], self.emp_id)
+        self.assertEqual(state["messages"][r1["id"]]["grant"], "grant-1")
+
+        r2 = letters.apply_secretary_send(
+            state, to=self.emp_id, text="task", grant="grant-1", idempotency_key="idem-1", now=99.0,
+        )
+        self.assertTrue(r2["duplicate"])
+        self.assertEqual(r2["id"], r1["id"])
+
+        with self.assertRaises(ValueError):
+            letters.apply_secretary_send(
+                state, to=self.emp_id, text="changed", grant="grant-1", idempotency_key="idem-1",
+            )
+        with self.assertRaises(ValueError):
+            letters.apply_secretary_send(state, to="0" * 64, text="unknown")
+
+    def test_bind_and_wake_single_transaction_and_fast_path(self):
+        wt2 = self.desk / "worktrees" / "worker-bind-wake"
+        wt2.mkdir()
+        emp2 = employees.register(self.root, str(wt2))["id"]
+        gen2 = wb.load(self.root)["trees"][emp2]["generation"]
+        other_wt = self.desk / "worktrees" / "wrong-cwd"
+        other_wt.mkdir()
+        letters.send(self.root, to=emp2, text="first task", env=self.sec_env, cwd=self.root)
+        ino_before = _ledger_ino(self.root)
+
+        # Wrong cwd or mismatched generation must reject with PermissionError and zero writes.
+        with self.assertRaises(PermissionError):
+            letters.bind_and_wake(self.root, emp2, "0" * 32, str(wt2), "cid-bw")
+        with self.assertRaises(PermissionError):
+            letters.bind_and_wake(self.root, emp2, gen2, str(other_wt), "cid-bw")
+        self.assertEqual(_ledger_ino(self.root), ino_before)
+
+        # First bind + wake happens in a single wb.mutate(..., publish=False) -> 1 LOCK_EX, 0 publish_views.
+        with mock.patch.object(wb, "mutate", wraps=wb.mutate) as mut, \
+                mock.patch.object(wb, "publish_views", wraps=wb.publish_views) as pub:
+            res1 = letters.bind_and_wake(self.root, emp2, gen2, str(wt2), "cid-bw")
+            self.assertEqual(mut.call_count, 1)
+            self.assertEqual(pub.call_count, 0)
+        self.assertEqual(res1, {"bound": True, "wake": True, "count": 1})
+
+        # Steady-state call under external LOCK_SH takes fast path (0 wb.mutate, 0 writes).
+        holder = (
+            "import fcntl, os, select, sys; fd = os.open(sys.argv[1], os.O_RDONLY); "
+            "fcntl.flock(fd, fcntl.LOCK_SH); sys.stdout.write('locked\\n'); sys.stdout.flush(); "
+            "select.select([sys.stdin], [], [], 5.0)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder, self.root],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "locked")
+            with mock.patch.object(wb, "mutate", wraps=wb.mutate) as mut:
+                res2 = letters.bind_and_wake(self.root, emp2, gen2, str(wt2), "cid-bw")
+                self.assertEqual(mut.call_count, 0)
+            self.assertEqual(res2, {"bound": False, "wake": False, "count": 0})
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+
+        # Hijack attempt by another conversation is rejected without writing.
+        ino_bound = _ledger_ino(self.root)
+        with self.assertRaises(PermissionError):
+            letters.bind_and_wake(self.root, emp2, gen2, str(wt2), "cid-other")
+        self.assertEqual(_ledger_ino(self.root), ino_bound)
+
 
 if __name__ == "__main__":
     unittest.main()
