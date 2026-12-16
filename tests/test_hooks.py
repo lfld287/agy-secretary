@@ -27,7 +27,8 @@ def _run_hook(
     payload: dict | str,
     *,
     env: dict[str, str] | None = None,
-) -> tuple[int, dict, float]:
+    return_stderr: bool = False,
+) -> tuple[int, dict, float] | tuple[int, dict, float, str]:
     raw = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     proc_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **(env or {})}
     t0 = time.monotonic()
@@ -41,6 +42,8 @@ def _run_hook(
         timeout=10,
     )
     elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if return_stderr:
+        return proc.returncode, json.loads(proc.stdout), elapsed_ms, proc.stderr
     return proc.returncode, json.loads(proc.stdout), elapsed_ms
 
 
@@ -159,8 +162,8 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(list(self.art.iterdir()), [])
 
         # Valid cwd binds coordinator; send mail before wake to test notification & zero-leak.
-        body, grant = "SECRET_TASK_BODY", "SECRET_GRANT_123"
-        letters.send(self.root, to=self.emp_id, text=body, grant=grant, env={}, cwd=self.root)
+        body = "SECRET_TASK_BODY"
+        letters.send(self.root, to=self.emp_id, text=body, env={}, cwd=self.root)
         rc, out, _ = _run_hook(
             self._payload("PreInvocation", cid="emp-1", cwd=str(self.wt), invocationNum=0, lastUserInput="start"),
             env=self.emp_env,
@@ -168,8 +171,12 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(wb.load(self.root)["trees"][self.emp_id]["coordinatorConversationId"], "emp-1")
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("mail claim", msg)
-        for secret in (body, grant, self.emp_gen):
+        boot_end = msg.index("[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]") + len("[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]")
+        boot_block, wake_prompt = msg[:boot_end], msg[boot_end:]
+        self.assertIn("[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]", boot_block)
+        self.assertIn("mail claim", wake_prompt)
+        self.assertIn("mail watch", wake_prompt)
+        for secret in (body, self.emp_gen):
             self.assertNotIn(secret, json.dumps(out))
 
         # Second PreInvocation without new mail is quiet.
@@ -187,6 +194,7 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out["decision"], "continue")
         self.assertIn("mail claim", out["reason"])
+        self.assertIn("mail watch", out["reason"])
 
         # Claim mail -> Stop with fullyIdle=True and no watcher -> continue to hang mail watch.
         letters.claim(self.root, env=self.emp_env, cwd=str(self.wt), conversation_id="emp-1")
@@ -220,6 +228,82 @@ class TestHooks(unittest.TestCase):
         self.assertEqual((rc, out), (0, {}))
         proc.kill()
         proc.wait()
+
+    def test_employee_stop_watch_guard_when_not_fully_idle(self) -> None:
+        # Send initial mail; first verify Stop guard with pending mail before claiming.
+        letters.send(self.root, to=self.emp_id, text="task-1", env={}, cwd=self.root)
+        _run_hook(
+            self._payload("PreInvocation", cid="emp-mid-1", cwd=str(self.wt), invocationNum=0, lastUserInput="start"),
+            env=self.emp_env,
+        )
+        # 0. Pending mail exists with fullyIdle=False -> continue with both mail claim and mail watch.
+        rc, out, _, err = _run_hook(
+            self._payload("Stop", cid="emp-mid-1", cwd=str(self.wt), terminationReason="NO_TOOL_CALL", continuationActive=False, fullyIdle=False),
+            env=self.emp_env,
+            return_stderr=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(out["decision"], "continue")
+        self.assertIn("mail claim", out["reason"])
+        self.assertIn("mail watch", out["reason"])
+
+        letters.claim(self.root, env=self.emp_env, cwd=str(self.wt), conversation_id="emp-mid-1")
+
+        # 1. fullyIdle=False (waiting on subagent / Swarm worker) without watcher -> continue to arm mail watch.
+        rc, out, _ = _run_hook(
+            self._payload("Stop", cid="emp-mid-1", cwd=str(self.wt), terminationReason="NO_TOOL_CALL", continuationActive=False, fullyIdle=False),
+            env=self.emp_env,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["decision"], "continue")
+        self.assertIn(CTL_PATH, out["reason"])
+        self.assertIn("mail watch", out["reason"])
+
+        # 2. fullyIdle=False with continuationActive=True and no watcher -> {} (prevent infinite loop).
+        rc, out, _ = _run_hook(
+            self._payload("Stop", cid="emp-mid-1", cwd=str(self.wt), terminationReason="NO_TOOL_CALL", continuationActive=True, fullyIdle=False),
+            env=self.emp_env,
+        )
+        self.assertEqual((rc, out), (0, {}))
+
+        # 3. fullyIdle=False with non-NO_TOOL_CALL terminationReason -> {}.
+        rc, out, _ = _run_hook(
+            self._payload("Stop", cid="emp-mid-1", cwd=str(self.wt), terminationReason="ERROR", continuationActive=False, fullyIdle=False),
+            env=self.emp_env,
+        )
+        self.assertEqual((rc, out), (0, {}))
+
+        # 4. fullyIdle=False with active watcher subprocess -> {} (allows waiting on subagents/Swarm).
+        watch_code = (
+            f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import watcher; "
+            f"watcher.watch({self.root!r}, timeout=5.0, poll_interval=1.0, cwd={str(self.wt)!r}, conversation_id='emp-mid-1')"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", watch_code],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **self.emp_env, "ANTIGRAVITY_CONVERSATION_ID": "emp-mid-1"},
+            cwd=str(self.wt),
+        )
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        deadline = time.monotonic() + 3.0
+        while not wb.is_watcher_active(self.root, self.emp_id, self.emp_gen) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(wb.is_watcher_active(self.root, self.emp_id, self.emp_gen))
+        rc, out, _ = _run_hook(
+            self._payload("Stop", cid="emp-mid-1", cwd=str(self.wt), terminationReason="NO_TOOL_CALL", continuationActive=False, fullyIdle=False),
+            env=self.emp_env,
+        )
+        self.assertEqual((rc, out), (0, {}))
+        proc.kill()
+        proc.wait()
+
+        # 5. Retired employee with fullyIdle=False -> {}.
+        employees.retire(self.root, emp_id=self.emp_id)
+        rc, out, _ = _run_hook(
+            self._payload("Stop", cid="emp-mid-1", cwd=str(self.wt), terminationReason="NO_TOOL_CALL", continuationActive=False, fullyIdle=False),
+            env=self.emp_env,
+        )
+        self.assertEqual((rc, out), (0, {}))
 
     def test_secretary_lifecycle_compaction_takeover_and_stop(self) -> None:
         # Missing workbench -> no disk write and updated init auto-activation guidance.
@@ -536,10 +620,9 @@ class TestHooks(unittest.TestCase):
         # Seed secrets in mail (including msg.id & idempotencyKey), employee generation, and credentials across all fields.
         employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), "emp-sec")
         mail_secret = "SECRET_MAIL_BODY_XYZ"
-        grant_secret = "SECRET_GRANT_XYZ"
         idem_secret = "IDEM_SECRET_KEY_999"
         sent_task = letters.send(
-            self.root, to=self.emp_id, text="task", grant=grant_secret, idempotency_key=idem_secret, env={}, cwd=self.root
+            self.root, to=self.emp_id, text="task", idempotency_key=idem_secret, env={}, cwd=self.root
         )
         sent_reply = letters.send(
             self.root, to="secretary", text=mail_secret, env=self.emp_env, cwd=str(self.wt), conversation_id="emp-sec"
@@ -589,7 +672,7 @@ class TestHooks(unittest.TestCase):
         sec_gen = employees.current_secretary_session(self.root)["generation"]
 
         for secret in (
-            mail_secret, grant_secret, idem_secret, sent_task["id"], sent_reply["id"],
+            mail_secret, idem_secret, sent_task["id"], sent_reply["id"],
             self.emp_gen, sec_gen, "PR_ERR_SECRET_444", "TREE_ERR_SECRET_555",
         ):
             self.assertNotIn(secret, msg)
@@ -761,7 +844,10 @@ class TestHooks(unittest.TestCase):
             )
         self.assertEqual(len(captured_targets), 1)
         self.assertEqual(len(captured_targets[0]), bootstrap.MAX_EMPLOYEES)
-        self.assertIn("watcher=unknown", out_many["injectSteps"][0]["systemMessage"]["systemMessage"])
+        many_msg = out_many["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("watcher=unknown", many_msg)
+        self.assertIn("watcher=inactive", many_msg)
+        self.assertNotIn("watcher=idle", many_msg)
 
     def test_ascii_locale_chinese_and_broken_pipe_and_normal_continuation_imports(self) -> None:
         import desk_ops
@@ -1035,8 +1121,8 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(list(self.art.iterdir()), [])
 
         # 2. First bind + pending mail -> single bind_and_wake, pre-injects protocols without secrets.
-        body, grant = "SECRET_BODY_BOOT", "SECRET_GRANT_BOOT"
-        letters.send(self.root, to=self.emp_id, text=body, grant=grant, env={}, cwd=self.root)
+        body = "SECRET_BODY_BOOT"
+        letters.send(self.root, to=self.emp_id, text=body, env={}, cwd=self.root)
         with (
             mock.patch.object(letters, "bind_and_wake", wraps=letters.bind_and_wake) as bw_spy,
             mock.patch.object(wb, "mutate", wraps=wb.mutate) as mut_spy,
@@ -1052,16 +1138,21 @@ class TestHooks(unittest.TestCase):
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertEqual(msg.count("[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]"), 1)
         self.assertEqual(msg.count("[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]"), 1)
-        self.assertIn("trigger: bind", msg)
-        self.assertIn("mode: mandatory-swarm-coordinator", msg)
-        self.assertIn("preloaded: employee.md,native_swarm/SKILL.md,swarm-addon.md", msg)
-        self.assertIn("员工信箱操作规程", msg)
-        self.assertIn("NATIVE_SWARM_BODY", msg)
-        self.assertIn("SWARM_ADDON_BODY", msg)
-        self.assertNotIn("name: native-swarm", msg)
-        self.assertNotIn("rule: addon", msg)
-        self.assertIn("mail claim", msg)
-        for secret in (body, grant, self.emp_gen):
+        boot_end = msg.index("[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]") + len("[/AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]")
+        boot_block, wake_prompt = msg[:boot_end], msg[boot_end:]
+        self.assertIn("trigger: bind", boot_block)
+        self.assertIn("mode: mandatory-swarm-coordinator", boot_block)
+        self.assertIn("preloaded: employee.md,native_swarm/SKILL.md,swarm-addon.md", boot_block)
+        self.assertIn("员工信箱操作规程", boot_block)
+        self.assertIn("NATIVE_SWARM_BODY", boot_block)
+        self.assertIn("SWARM_ADDON_BODY", boot_block)
+        self.assertNotIn("name: native-swarm", boot_block)
+        self.assertNotIn("rule: addon", boot_block)
+        self.assertIn("mail claim", wake_prompt)
+        self.assertIn("mail watch", wake_prompt)
+        self.assertIn("endpoint_retired", boot_block)
+        self.assertIn("Unknown employee or generation mismatch", boot_block)
+        for secret in (body, self.emp_gen):
             self.assertNotIn(secret, json.dumps(out))
 
         emp_sess = self.art / "scratch" / "employee_session.json"

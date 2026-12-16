@@ -443,7 +443,7 @@ class TestWorkbench(unittest.TestCase):
             {"m1": {k: v for k, v in valid_base.items() if k != "text"}},  # missing text
             {"m1": {**valid_base, "createdAt": "bad"}},  # bad createdAt
             {"m1": {**valid_base, "claimedAt": "not-a-number"}},  # bad claimedAt
-            {"m1": {**valid_base, "grant": 123}},  # bad grant type
+            {"m1": {**valid_base, "idempotencyKey": 123}},  # bad idempotencyKey type
         ]
         for bad in bad_records:
             payload = json.loads(good_bytes.decode("utf-8"))
@@ -465,6 +465,23 @@ class TestWorkbench(unittest.TestCase):
             self.assertEqual(self.ledger.stat().st_ino, before_ino)
         self.ledger.write_bytes(good_bytes)
         self.ledger.chmod(0o600)
+
+    def test_legacy_v3_ledger_with_grant_field_loads_cleanly(self):
+        wb.init(self.root)
+        payload = json.loads(self.ledger.read_text(encoding="utf-8"))
+        payload["messages"] = {
+            "m1": {
+                "id": "m1", "seq": 1, "sender": "secretary", "to": EMP64,
+                "generation": GEN32, "text": "legacy task", "grant": "old grant",
+                "createdAt": 1.0, "claimedAt": None,
+            },
+        }
+        self.ledger.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        self.ledger.chmod(0o600)
+
+        loaded = wb.load(self.root)
+        self.assertEqual(loaded["messages"]["m1"]["text"], "legacy task")
+        self.assertEqual(loaded["messages"]["m1"]["grant"], "old grant")
 
 
 if __name__ == "__main__":

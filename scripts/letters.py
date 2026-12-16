@@ -1,4 +1,4 @@
-"""Single-ledger bidirectional mailbox with explicit wake, claim, and grant rules."""
+"""Single-ledger bidirectional mailbox with explicit wake and claim rules."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -187,8 +187,8 @@ def pending_messages(
     return items
 
 
-def _project(msg: dict[str, Any], *, include_grant: bool = False) -> dict[str, Any]:
-    out = {
+def _project(msg: dict[str, Any]) -> dict[str, Any]:
+    return {
         "id": msg["id"],
         "seq": msg["seq"],
         "sender": msg["sender"],
@@ -199,9 +199,6 @@ def _project(msg: dict[str, Any], *, include_grant: bool = False) -> dict[str, A
         "claimedAt": msg.get("claimedAt"),
         "returnedAt": msg.get("returnedAt"),
     }
-    if include_grant and "grant" in msg:
-        out["grant"] = msg["grant"]
-    return out
 
 
 def _receipt(msg: dict[str, Any], *, duplicate: bool) -> dict[str, Any]:
@@ -222,14 +219,11 @@ def _next_seq(state: dict[str, Any]) -> int:
 def validate_secretary_send(
     text: str,
     *,
-    grant: str | None = None,
     idempotency_key: str | None = None,
 ) -> None:
-    """Validate text, grant, and idempotency_key for a secretary-to-employee letter."""
+    """Validate text and idempotency_key for a secretary-to-employee letter."""
     if not _valid_text(text):
         raise ValueError("Expected nonblank message text of at most 65536 characters without NUL")
-    if grant is not None and not _valid_text(grant):
-        raise ValueError("Expected grant to be a nonblank string of at most 65536 characters without NUL")
     if idempotency_key is not None and not _valid_idempotency_key(idempotency_key):
         raise ValueError("Expected nonblank idempotency_key of at most 128 characters without NUL")
 
@@ -241,7 +235,6 @@ def _append_message(
     target: str,
     gen: str,
     text: str,
-    grant: str | None = None,
     idempotency_key: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -250,7 +243,7 @@ def _append_message(
             if (existing.get("sender") == sender and existing.get("to") == target
                     and existing.get("generation") == gen
                     and existing.get("idempotencyKey") == idempotency_key):
-                if existing.get("text") == text and existing.get("grant") == grant:
+                if existing.get("text") == text:
                     return _receipt(existing, duplicate=True)
                 raise ValueError("Idempotency key conflict with different payload")
     else:
@@ -258,7 +251,7 @@ def _append_message(
             if (wb.is_message_deliverable(existing)
                     and existing.get("sender") == sender and existing.get("to") == target
                     and existing.get("generation") == gen
-                    and existing.get("text") == text and existing.get("grant") == grant):
+                    and existing.get("text") == text):
                 return _receipt(existing, duplicate=True)
 
     msg_id = "msg-" + secrets.token_hex(16)
@@ -277,8 +270,6 @@ def _append_message(
         "claimedAt": None,
         "returnedAt": None,
     }
-    if grant is not None:
-        record["grant"] = grant
     if idempotency_key is not None:
         record["idempotencyKey"] = idempotency_key
     state["messages"][msg_id] = record
@@ -290,12 +281,11 @@ def apply_secretary_send(
     *,
     to: str,
     text: str,
-    grant: str | None = None,
     idempotency_key: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Validate and append a secretary-to-employee letter in-place."""
-    validate_secretary_send(text=text, grant=grant, idempotency_key=idempotency_key)
+    validate_secretary_send(text=text, idempotency_key=idempotency_key)
     if not _is_hex64(to):
         raise ValueError("Expected a 64-hex employee id as recipient")
     tree = state["trees"].get(to)
@@ -307,7 +297,6 @@ def apply_secretary_send(
         target=to,
         gen=tree["generation"],
         text=text,
-        grant=grant,
         idempotency_key=idempotency_key,
         now=now,
     )
@@ -318,7 +307,6 @@ def send(
     *,
     to: str | None = None,
     text: str,
-    grant: str | None = None,
     idempotency_key: str | None = None,
     env: Mapping[str, str] | None = None,
     cwd: str | None = None,
@@ -328,7 +316,7 @@ def send(
     caller = detect_caller_env(env)
     is_secretary = caller["role"] == _SECRETARY
     if is_secretary:
-        validate_secretary_send(text=text, grant=grant, idempotency_key=idempotency_key)
+        validate_secretary_send(text=text, idempotency_key=idempotency_key)
         if not _is_hex64(to):
             raise ValueError("Expected a 64-hex employee id as recipient")
     else:
@@ -338,8 +326,6 @@ def send(
             raise ValueError("Expected nonblank idempotency_key of at most 128 characters without NUL")
         if to is not None and to != _SECRETARY:
             raise ValueError("Employees can only send mail to secretary")
-        if grant is not None:
-            raise ValueError("Employees cannot attach grant to mail")
 
     cid = _resolve_cid(env, conversation_id)
 
@@ -355,7 +341,6 @@ def send(
                 state,
                 to=to,
                 text=text,
-                grant=grant,
                 idempotency_key=idempotency_key,
             )
         tree = verify_employee(root, state, caller, cwd=cwd, conversation_id=cid)
@@ -365,7 +350,6 @@ def send(
             target=_SECRETARY,
             gen=tree["generation"],
             text=text,
-            grant=None,
             idempotency_key=idempotency_key,
         )
 
@@ -510,7 +494,7 @@ def claim(
         now = time.time()
         for msg in items:
             msg["claimedAt"] = now
-        return {"messages": [_project(m, include_grant=is_employee) for m in items]}
+        return {"messages": [_project(m) for m in items]}
 
     return _mutate(root, take)
 
@@ -525,7 +509,7 @@ def inbox(
     cwd: str | None = None,
     conversation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Read-only mailbox history projection. Never exposes grant or generation."""
+    """Read-only mailbox history projection. Never exposes generation."""
     caller = detect_caller_env(env)
     if type(limit) is not int or limit < 1:
         raise ValueError("Expected limit to be a positive integer")
@@ -566,6 +550,6 @@ def inbox(
                     continue
                 items.append(msg)
             items.sort(key=_sort_key)
-            return {"messages": [_project(m, include_grant=False) for m in items[-limit:]]}
+            return {"messages": [_project(m) for m in items[-limit:]]}
     except _Denied as exc:
         raise exc.args[0] from None

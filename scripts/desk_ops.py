@@ -37,7 +37,7 @@ def _tree(tree, *, root=None, tid=None):
         out['status'] = 'retired' if tree.get('status') == 'retired' else 'historical'
     error = tree.get('error')
     if isinstance(error, str) and error:
-        for secret_field in ('generation', 'grant'):
+        for secret_field in ('generation',):
             secret = tree.get(secret_field)
             if isinstance(secret, str) and secret:
                 error = error.replace(secret, '[redacted]')

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from typing import Any, NoReturn
 
@@ -29,39 +28,8 @@ class _Parser(argparse.ArgumentParser):
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
 
-    @staticmethod
-    def _redact_extra_token(token: str) -> str:
-        if token.startswith("-"):
-            if "=" in token:
-                return f"{token.split('=', 1)[0]}=[redacted]"
-            return token
-        return "[redacted]"
-
-    def parse_args(
-        self,
-        args: Any = None,
-        namespace: argparse.Namespace | None = None,
-    ) -> argparse.Namespace:
-        parsed, extras = self.parse_known_args(args, namespace)
-        if extras:
-            redacted = [self._redact_extra_token(token) for token in extras]
-            self.error(f"unrecognized arguments: {' '.join(redacted)}")
-        return parsed
-
     def error(self, message: str) -> NoReturn:
-        redacted = re.sub(
-            r"ignored explicit argument .*",
-            "ignored explicit argument '[redacted]'",
-            message,
-            flags=re.DOTALL,
-        )
-        redacted = re.sub(
-            r"(?<![A-Za-z0-9_-])(--?[A-Za-z0-9][A-Za-z0-9_-]*)=.*?(?=\s+--?[A-Za-z0-9]|\s+\[redacted\]|$)",
-            r"\1=[redacted]",
-            redacted,
-            flags=re.DOTALL,
-        )
-        raise _UsageError(redacted)
+        raise _UsageError(message)
 
     def exit(self, status: int = 0, message: str | None = None) -> NoReturn:
         if status != 0:
@@ -72,11 +40,35 @@ class _Parser(argparse.ArgumentParser):
         raise SystemExit(0)
 
 
+def _skip_workbench_opts(argv: list[str], idx: int) -> int:
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--workbench":
+            if idx + 1 >= len(argv) or argv[idx + 1] == "--":
+                return len(argv)
+            idx += 2
+        elif tok.startswith("--workbench="):
+            idx += 1
+        else:
+            break
+    return idx
+
+
 def _normalize_agy_args(argv: list[str]) -> list[str]:
-    out: list[str] = []
-    i = 0
+    idx = _skip_workbench_opts(argv, 0)
+    if idx >= len(argv) or argv[idx] != "employee":
+        return list(argv)
+    idx = _skip_workbench_opts(argv, idx + 1)
+    if idx >= len(argv) or argv[idx] not in ("register", "launch"):
+        return list(argv)
+    start = idx + 1
+    out = list(argv[:start])
+    i = start
     while i < len(argv):
-        if argv[i] == "--agy-arg" and i + 1 < len(argv):
+        if argv[i] == "--":
+            out.extend(argv[i:])
+            break
+        if argv[i] == "--agy-arg" and i + 1 < len(argv) and argv[i + 1] != "--":
             out.append(f"--agy-arg={argv[i + 1]}")
             i += 2
         else:
@@ -239,11 +231,8 @@ def _cmd_employee_launch(a: argparse.Namespace) -> dict[str, Any]:
         raise _UsageError("--repo requires --sha")
     if a.repo is not None and a.replace is not None:
         raise _UsageError("--repo cannot be combined with --replace")
-    if a.text_file == "-" and a.grant_file == "-":
-        raise _UsageError("Cannot read both --text-file and --grant-file from stdin")
     root = _resolve_root(getattr(a, "workbench", None), allow_employee=False)
     text = _read_text(a.text, a.text_file)
-    grant = _read_text(a.grant, a.grant_file) if (a.grant is not None or a.grant_file is not None) else None
     return launcher.launch(
         root,
         a.path,
@@ -256,7 +245,6 @@ def _cmd_employee_launch(a: argparse.Namespace) -> dict[str, Any]:
         agy_args=a.agy_arg or None,
         auto=a.auto,
         rex_session=a.rex_session,
-        grant=grant,
         idempotency_key=a.idempotency_key,
     )
 
@@ -267,12 +255,9 @@ def _cmd_employee_retire(a: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_mail_send(a: argparse.Namespace) -> dict[str, Any]:
     root = _resolve_root(getattr(a, "workbench", None), allow_employee=True)
-    if a.text_file == "-" and a.grant_file == "-":
-        raise _UsageError("Cannot read both --text-file and --grant-file from stdin")
     text = _read_text(a.text, a.text_file)
-    grant = _read_text(a.grant, a.grant_file) if (a.grant is not None or a.grant_file is not None) else None
     return letters.send(
-        root, to=a.to, text=text, grant=grant, idempotency_key=a.idempotency_key, conversation_id=os.environ.get(_CID_ENV),
+        root, to=a.to, text=text, idempotency_key=a.idempotency_key, conversation_id=os.environ.get(_CID_ENV),
     )
 
 
@@ -358,9 +343,6 @@ def _build_parser() -> _Parser:
     ltext = p_elaunch.add_mutually_exclusive_group(required=True)
     ltext.add_argument("--text")
     ltext.add_argument("--text-file")
-    lgrant = p_elaunch.add_mutually_exclusive_group()
-    lgrant.add_argument("--grant")
-    lgrant.add_argument("--grant-file")
     p_elaunch.set_defaults(handler=_cmd_employee_launch)
     p_eret = emp.add_parser("retire", parents=[wb_opt])
     p_eret.add_argument("--id", required=True)
@@ -372,9 +354,6 @@ def _build_parser() -> _Parser:
     mtext = p_msend.add_mutually_exclusive_group(required=True)
     mtext.add_argument("--text")
     mtext.add_argument("--text-file")
-    mgrant = p_msend.add_mutually_exclusive_group()
-    mgrant.add_argument("--grant")
-    mgrant.add_argument("--grant-file")
     p_msend.add_argument("--idempotency-key")
     p_msend.set_defaults(handler=_cmd_mail_send)
     mail.add_parser("claim", parents=[wb_opt]).set_defaults(handler=_cmd_mail_claim)

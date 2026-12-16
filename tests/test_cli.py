@@ -16,6 +16,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import employees
 import layout
+import secretaryctl
 
 
 class TestCLI(unittest.TestCase):
@@ -145,40 +146,39 @@ class TestCLI(unittest.TestCase):
         self.assertEqual((rc, res["data"]["retired"]), (0, True))
         self.assertNotIn("generation", raw)
 
-        grant_secret, body_secret = "ALLOW_ONLY_UNIT_TESTS_GRANT_XYZ", "TASK_SECRET_PAYLOAD_ABC"
-        grant_file = self.base / "grant.txt"
-        grant_file.write_text(grant_secret, encoding="utf-8")
+        body_secret = "TASK_SECRET_PAYLOAD_ABC"
+        body_file = self.base / "body.txt"
+        body_file.write_text(body_secret, encoding="utf-8")
 
         rc, res, raw = self._run(
-            "mail", "send", "--to", emp_id, "--text-file", "-", "--grant-file", str(grant_file), "--idempotency-key", "k1",
-            env=sec_env, stdin_text=body_secret,
+            "mail", "send", "--to", emp_id, "--text-file", str(body_file), "--idempotency-key", "k1",
+            env=sec_env,
         )
         self.assertEqual(rc, 0, res)
-        for s in (grant_secret, body_secret, emp_gen):
+        for s in (body_secret, emp_gen):
             self.assertNotIn(s, raw)
 
-        rc, res, raw = self._run("mail", "send", "--to", emp_id, "--text", "second", "--grant-file", "-", env=sec_env, stdin_text="SECOND_GRANT_999")
+        rc, res, raw = self._run("mail", "send", "--to", emp_id, "--text-file", "-", env=sec_env, stdin_text="SECOND_BODY_999")
         self.assertEqual(rc, 0, res)
-        self.assertNotIn("SECOND_GRANT_999", raw)
+        self.assertNotIn("SECOND_BODY_999", raw)
 
         rc, res, raw = self._run("mail", "inbox", "--unclaimed-only", "--limit", "10", cwd=str(wt), env=emp_env)
         self.assertEqual((rc, len(res["data"]["messages"])), (0, 2))
-        for s in (grant_secret, "SECOND_GRANT_999", emp_gen):
-            self.assertNotIn(s, raw)
+        self.assertNotIn(emp_gen, raw)
 
         rc, _, raw = self._run("view", env=sec_env)
         self.assertEqual(rc, 0)
-        self.assertNotIn(grant_secret, raw)
+        self.assertNotIn(body_secret, raw)
         self.assertNotIn(emp_gen, raw)
 
         rc, res, raw = self._run("mail", "watch", "--timeout", "1", "--poll-interval", "0.1", cwd=str(wt), env=emp_env)
         self.assertEqual((rc, res["data"]["status"]), (0, "pending_unclaimed"))
-        for s in (body_secret, grant_secret, emp_gen):
+        for s in (body_secret, "SECOND_BODY_999", emp_gen):
             self.assertNotIn(s, raw)
 
         rc, res, raw = self._run("mail", "claim", cwd=str(wt), env=emp_env)
         self.assertEqual(rc, 0, res)
-        self.assertEqual([m["grant"] for m in res["data"]["messages"]], [grant_secret, "SECOND_GRANT_999"])
+        self.assertEqual([m["text"] for m in res["data"]["messages"]], [body_secret, "SECOND_BODY_999"])
         self.assertNotIn(emp_gen, raw)
 
         self.assertEqual(self._run("mail", "send", "--text", "done", cwd=str(wt), env=emp_env)[0], 0)
@@ -220,13 +220,13 @@ class TestCLI(unittest.TestCase):
 
         rc, res, raw = self._run(
             "employee", "launch", "--path", "worktrees/launched/w1", "--auto",
-            "--rex-session", "s1", "--text", "CLI_SECRET_BODY", "--grant", "CLI_SECRET_GRANT",
+            "--rex-session", "s1", "--text", "CLI_SECRET_BODY",
             env=sec_env,
         )
         self.assertEqual(rc, 0, res)
         self.assertEqual(set(res["data"].keys()), {"id", "cwd", "blockId", "mail"})
         self.assertEqual(res["data"]["blockId"], "blk-cli-1")
-        for secret in ("CLI_SECRET_BODY", "CLI_SECRET_GRANT", "argv", "generation"):
+        for secret in ("CLI_SECRET_BODY", "argv", "generation"):
             self.assertNotIn(secret, raw)
 
         emp_id = res["data"]["id"]
@@ -246,16 +246,17 @@ class TestCLI(unittest.TestCase):
         for cmd in (
             (), ("unknown-cmd",), ("record", "project", "--stdin", "--id", "a", "--path", "/tmp"),
             ("record", "pr", "--key", "org/a#1", "--error", "e", "--state", "OPEN"),
-            ("mail", "send", "--text-file", "-", "--grant-file", "-"),
+            ("mail", "send", "--to", "a" * 64, "--text", "hi", "--grant", "g"),
+            ("mail", "send", "--to", "a" * 64, "--text", "hi", "--grant-file", "/tmp/g"),
             ("notes", "write", "--kind", "project", "--topic", "t", "--expected-revision", "0"),
             ("employee", "register", "--path", str(self.desk / "worktrees" / "x"), "--swarm"),
             ("employee", "register", "--path", str(self.desk / "worktrees" / "x"), "--no-swarm"),
             ("employee", "launch", "--path", "worktrees/x", "--repo", "/tmp", "--text", "hi"),
             ("employee", "launch", "--path", "worktrees/x", "--repo", "/tmp", "--sha", "a" * 40, "--replace", "b" * 64, "--text", "hi"),
-            ("employee", "launch", "--path", "worktrees/x", "--text-file", "-", "--grant-file", "-"),
             ("employee", "launch", "--path", "worktrees/x", "--text", "hi", "--text-file", "/tmp/f"),
             ("employee", "launch", "--path", "worktrees/x"),
-            ("employee", "launch", "--path", "worktrees/x", "--text", "hi", "--grant", "g", "--grant-file", "/tmp/g"),
+            ("employee", "launch", "--path", "worktrees/x", "--text", "hi", "--grant", "g"),
+            ("employee", "launch", "--path", "worktrees/x", "--text", "hi", "--grant-file", "/tmp/g"),
             ("employee", "launch", "--path", "worktrees/x", "--text", "hi", "--swarm"),
             ("employee", "launch", "--path", "worktrees/x", "--text", "hi", "--no-swarm"),
         ):
@@ -362,74 +363,53 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(ledger_path.stat().st_ino, ino_off)
         self.assertIsNone(employees.current_secretary_session(self.root))
 
-    def test_usage_errors_redact_inline_flag_values_and_disable_abbrev(self) -> None:
-        cases = [
-            (
-                ("employee", "launch", "--path", "worktrees/x", "--text", "ok", "--g=allow git commit --amend SECRET_TAIL"),
-                "unrecognized arguments: --g=[redacted]",
-            ),
-            (
-                ("employee", "launch", "--path", "worktrees/x", "--text", "ok", "--g=line1\n---\nSECRET_AFTER_HR"),
-                "unrecognized arguments: --g=[redacted]",
-            ),
-            (
-                ("employee", "launch", "--path", "worktrees/x", "--text", "ok", "--g", "SECRET_SPACE"),
-                "unrecognized arguments: --g [redacted]",
-            ),
-            (
-                ("mail", "claim", "--text", "SECRET_BODY", "--grant", "SECRET_GRANT"),
-                "unrecognized arguments: --text [redacted] --grant [redacted]",
-            ),
-            (
-                ("employee", "launch", "--path", "worktrees/x", "--text", "ok", "--auto=SECRET_AUTO"),
-                "ignored explicit argument '[redacted]'",
-            ),
-            (
-                ("employee", "launch", "--path", "worktrees/x", "--text", "ok", "-g=SECRET_SHORT"),
-                "unrecognized arguments: -g=[redacted]",
-            ),
-            (
-                ("employee", "launch", "--path", "worktrees/x", "--text", "ok", "--t=SECRET_BODY", "--g=SECRET_GRANT"),
-                "unrecognized arguments: --t=[redacted] --g=[redacted]",
-            ),
-            (
-                ("mail", "claim", "--text=SECRET_BODY", "--grant=SECRET_GRANT"),
-                "unrecognized arguments: --text=[redacted] --grant=[redacted]",
-            ),
-            (
-                ("employee", "launch", "--path", str(self.desk / "w"), "--text=SECRET_BODY", "--unknown=SECRET_GRANT"),
-                "unrecognized arguments: --unknown=[redacted]",
-            ),
-        ]
-        secrets = (
-            "SECRET_TAIL",
-            "SECRET_AFTER_HR",
-            "SECRET_SPACE",
-            "SECRET_BODY",
-            "SECRET_GRANT",
-            "SECRET_AUTO",
-            "SECRET_SHORT",
+    def test_usage_errors_disable_abbrev_and_reject_grant_without_stdin(self) -> None:
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(os.close, r_fd)
+        self.addCleanup(os.close, w_fd)
+        cases = (
+            ("employee", "launch", "--path", "worktrees/x", "--text", "ok", "--g=foo"),
+            ("mail", "send", "--to", "a" * 64, "--text-file", "-", "--grant", "allow"),
+            ("mail", "send", "--to", "a" * 64, "--text-file", "-", "--grant=allow"),
+            ("mail", "send", "--to", "a" * 64, "--text-file", "-", "--grant-file", "plan.txt"),
+            ("employee", "launch", "--path", "worktrees/x", "--text-file", "-", "--grant", "allow"),
         )
-        for args, expected_error in cases:
+        for args in cases:
             with self.subTest(args=args):
                 proc = subprocess.run(
                     [sys.executable, "-B", CTL, *args],
                     cwd=self.root,
                     env=self.base_env,
+                    stdin=r_fd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
-                    timeout=10,
+                    timeout=5,
                 )
                 self.assertEqual(proc.returncode, 2, (args, proc.stdout, proc.stderr))
                 self.assertEqual(proc.stderr, "")
-                for secret in secrets:
-                    self.assertNotIn(secret, proc.stdout)
-                    self.assertNotIn(secret, proc.stderr)
                 self.assertNotIn("ambiguous option", proc.stdout)
                 payload = json.loads(proc.stdout.strip())
                 self.assertFalse(payload["ok"])
-                self.assertIn(expected_error, payload["error"])
+                self.assertIn("unrecognized arguments:", payload["error"])
+
+    def test_employee_agy_arg_with_workbench_options(self) -> None:
+        desk = str(self.desk)
+        for argv in (
+            ["--workbench", desk, "employee", "launch", "--path", "worktrees/x", "--text", "ok", "--agy-arg", "--mode"],
+            [f"--workbench={desk}", "employee", "register", "--path", "worktrees/x", "--agy-arg", "--mode"],
+            ["employee", "--workbench", desk, "launch", "--path", "worktrees/x", "--text", "ok", "--agy-arg", "--mode"],
+        ):
+            with self.subTest(argv=argv):
+                ns = secretaryctl._build_parser().parse_args(secretaryctl._normalize_agy_args(argv))
+                self.assertEqual(ns.agy_arg, ["--mode"])
+                self.assertEqual(ns.workbench, desk)
+        for unchanged in (
+            ["employee", "register", "--path", "x", "--", "--agy-arg", "--mode"],
+            ["--workbench", "--", "employee", "register", "--path", "x", "--agy-arg", "--mode"],
+        ):
+            with self.subTest(unchanged=unchanged):
+                self.assertEqual(secretaryctl._normalize_agy_args(unchanged), unchanged)
 
 
 if __name__ == "__main__":

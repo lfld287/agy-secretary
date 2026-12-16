@@ -112,17 +112,16 @@ class TestWatcher(unittest.TestCase):
 
     def test_pending_unclaimed_and_zero_leakage(self) -> None:
         body = "SECRET_MAIL_BODY_12345"
-        grant = "SECRET_GRANT_TOKEN_98765"
-        letters.send(self.root, to=self.emp_id, text=body, grant=grant, env={}, cwd=self.root, conversation_id=self.sec_cid)
+        letters.send(self.root, to=self.emp_id, text=body, env={}, cwd=self.root, conversation_id=self.sec_cid)
 
         res = watcher.watch(self.root, timeout=5.0, poll_interval=1.0, env=self.emp_env, cwd=str(self.wt))
         self.assertEqual(res, {"status": "pending_unclaimed", "actor": self.emp_id, "pendingCount": 1})
-        self._assert_no_secrets(json.dumps(res), body, grant, self.emp_gen)
+        self._assert_no_secrets(json.dumps(res), body, self.emp_gen)
 
         lock_path = Path(wb.watcher_lock_path(self.root, self.emp_id, self.emp_gen))
         self.assertTrue(lock_path.is_file())
         self.assertFalse(wb.is_watcher_active(self.root, self.emp_id, self.emp_gen))
-        self._assert_no_secrets(lock_path.read_text(encoding="utf-8"), body, grant, self.emp_gen)
+        self._assert_no_secrets(lock_path.read_text(encoding="utf-8"), body, self.emp_gen)
 
     def test_already_watching_cross_process(self) -> None:
         proc = _spawn_watcher(self.root, timeout=10.0, poll_interval=5.0, env=self.emp_env, cwd=str(self.wt))
@@ -145,15 +144,14 @@ class TestWatcher(unittest.TestCase):
         _wait_active(self.root, self.emp_id, self.emp_gen)
 
         body = "KQUEUE_SECRET_BODY"
-        grant = "KQUEUE_SECRET_GRANT"
         t0 = time.monotonic()
-        letters.send(self.root, to=self.emp_id, text=body, grant=grant, env={}, cwd=self.root, conversation_id=self.sec_cid)
+        letters.send(self.root, to=self.emp_id, text=body, env={}, cwd=self.root, conversation_id=self.sec_cid)
         res = _finish(proc)
         elapsed = time.monotonic() - t0
 
         self.assertEqual(res, {"status": "mail_arrived", "actor": self.emp_id, "pendingCount": 1})
         self.assertLess(elapsed, 0.5, f"Expected kqueue wake < 0.5s, got {elapsed:.3f}s")
-        self._assert_no_secrets(json.dumps(res), body, grant, self.emp_gen)
+        self._assert_no_secrets(json.dumps(res), body, self.emp_gen)
 
     def test_force_poll_fallback(self) -> None:
         proc = _spawn_watcher(

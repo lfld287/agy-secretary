@@ -269,11 +269,14 @@ def _build_argv(canonical_root: str, worktree_path: str, emp_id: str, generation
         "若上下文已包含 Hook 预注入块 `[AGY_SECRETARY_EMPLOYEE_BOOTSTRAP]`，请直接跳过重读其中已预加载的规程文档，"
         f"首轮立即并行运行 `python3 -B {shlex.quote(str(ctl_script))} mail claim` 领取你的初始任务"
         "（若需要角色摘要且上下文缺少 `[AGY_FLEET_SWARM_BOOTSTRAP]`，则在同轮并行查询角色摘要）；"
-        f"仅在缺少该预注入块时，再按路径回退阅读 {json.dumps(str(employee_doc))}（员工信箱与授权规程）、"
+        f"仅在缺少该预注入块时，再按路径回退阅读 {json.dumps(str(employee_doc))}（员工信箱规程）、"
         f"{json.dumps(str(native_swarm_skill))}"
         f"（若 {json.dumps(str(swarm_addon))} 存在也请一并阅读），并立即执行上述 `mail claim` 命令。"
+        "领信后不必等任务结束，立即使用 `run_command(WaitMsBeforeAsync=500, IsDaemon=false)` 后台挂起一次性 "
+        f"`python3 -B {shlex.quote(str(ctl_script))} mail watch`（收到 `mail_arrived` / `pending_unclaimed` 唤醒后先 `mail claim` 再重挂，`timeout` 直接重挂；若返回 `endpoint_retired`，或 `mail claim` / `mail watch` 因地址已注销或代际不符失败，均视为已退场：立即停止新派工、通知并确认在跑 Swarm 成员停写、保留现场后退出，不再重挂），"
+        "以便派发与等待 Swarm 成员期间也能随时接收秘书来信。"
         "请严格作为 Swarm Coordinator，使用 `swarm` 工具（`title`、`add` 等）将所有技术调查、代码修改、测试与核验派发给 Swarm 成员执行，"
-        "绝不退化为单 Agent 直接代劳，并严格遵守当前信件顶层 `grant` 授权边界。"
+        "绝不退化为单 Agent 直接代劳；在当前工作目录 / worktree 内自由完成调研、改码与测试；未经秘书明确要求，不得执行 `git push` 或外部平台写操作。"
     )
     argv = ["/usr/bin/env"]
     for name in _UNSET_ENV:

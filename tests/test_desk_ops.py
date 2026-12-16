@@ -36,13 +36,11 @@ class TestDeskOps(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def test_view_aggregates_watcher_liveness_without_leaking_secrets(self):
-        grant = "secret-grant-token"
-
         def seed(s):
             s["trees"][TID_LIVE] = dict(
-                id=TID_LIVE, status="registered", generation=GEN, grant=grant,
+                id=TID_LIVE, status="registered", generation=GEN,
                 path=f"{self.root}/worktrees/{TID_LIVE}",
-                error=f"failed for {GEN} with {grant} at https://secret.example/x",
+                error=f"failed for {GEN} at https://secret.example/x",
             )
             s["trees"][TID_IDLE] = dict(id=TID_IDLE, status="registered", generation=GEN)
             s["trees"][TID_OLD] = dict(id=TID_OLD, status="retired", generation=GEN)
@@ -73,7 +71,6 @@ class TestDeskOps(unittest.TestCase):
 
         dumped = json.dumps(brief)
         self.assertNotIn(GEN, dumped)
-        self.assertNotIn(grant, dumped)
         self.assertNotIn("secret-letter-body", dumped)
         self.assertNotIn("secret.example", dumped)
         self.assertGreater(brief["asOf"], 0)

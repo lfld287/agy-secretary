@@ -86,7 +86,6 @@ class TestLauncher(unittest.TestCase):
             self.root,
             "worktrees/topic/w1",
             text="TASK_SECRET_1",
-            grant="GRANT_SECRET_1",
             auto=True,
             rex_session="sess-1",
             idempotency_key="idem-1",
@@ -98,7 +97,7 @@ class TestLauncher(unittest.TestCase):
         self.assertEqual(res["blockId"], "blk-123")
         self.assertTrue((self.desk / "worktrees" / "topic" / "w1").is_dir())
         raw = json.dumps(res)
-        for secret in ("TASK_SECRET_1", "GRANT_SECRET_1", "argv", "generation"):
+        for secret in ("TASK_SECRET_1", "argv", "generation"):
             self.assertNotIn(secret, raw)
 
         rex_call = json.loads(self.rex_log.read_text(encoding="utf-8"))["argv"]
@@ -332,7 +331,7 @@ class TestLauncher(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import os, sys\n"
             "gen = [a.split('=', 1)[1] for a in sys.argv if a.startswith('AGY_SECRETARY_GENERATION=')][0]\n"
-            "sys.stderr.write(f'boom gen={gen} grant=TOP_SECRET_GRANT text=TOP_SECRET_TEXT')\n"
+            "sys.stderr.write(f'boom gen={gen} text=TOP_SECRET_TEXT')\n"
             "sys.exit(7)\n",
             encoding="utf-8",
         )
@@ -344,20 +343,20 @@ class TestLauncher(unittest.TestCase):
                 self.root,
                 str(target),
                 text="TOP_SECRET_TEXT",
-                grant="TOP_SECRET_GRANT",
                 agy_bin=str(self.agy),
                 rex_bin=str(bad_rex),
             )
         msg = str(ctx.exception)
         self.assertIn("retired", msg)
         self.assertIn("cleaned", msg)
-        self.assertNotIn("TOP_SECRET_GRANT", msg)
         self.assertNotIn("TOP_SECRET_TEXT", msg)
         self.assertNotIn("-i", msg)
         self.assertFalse(target.exists())
         self.assertFalse((self.desk / "worktrees" / "fail-grp").exists())
         trees = wb.load(self.root)["trees"]
         self.assertTrue(all(t["status"] == "retired" for t in trees.values()))
+        for tree in trees.values():
+            self.assertNotIn(tree["generation"], msg)
 
     def test_stage3_rex_timeout_retires_but_preserves_worktree(self) -> None:
         slow_rex = self.bin_dir / "slow-rex"

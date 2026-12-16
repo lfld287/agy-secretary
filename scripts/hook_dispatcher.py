@@ -219,19 +219,29 @@ def _handle_employee(event: str, payload: dict[str, Any], env: dict[str, str]) -
                     parts.append(boot_block)
             if res.get("wake"):
                 n = int(res.get("count", 1))
-                parts.append(f"[agy-secretary] 信箱有 {n} 封待领新信件，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
+                parts.append(
+                    f"[agy-secretary] 信箱有 {n} 封待领新信件，请运行 `{_ctl_cmd('mail claim')}` 查看并处理；"
+                    f"领信后若无活跃监听，请立即后台挂起 `{_ctl_cmd('mail watch')}` 保持任务期可随时唤醒。"
+                )
             return _inject("\n\n".join(parts)) if parts else {}
         if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and _not_continuing(payload):
             state = wb.load(root)
             letters.verify_employee(root, state, caller, cwd=cwd, conversation_id=conv_id)
             if letters.pending_messages(state, emp_id, generation=gen):
-                return {"decision": "continue", "reason": f"信箱仍有未领取的新信件，请先运行 `{_ctl_cmd('mail claim')}` 查看并处理。"}
-            if payload.get("fullyIdle") is True and not wb.is_watcher_active(root, emp_id, gen):
                 return {
                     "decision": "continue",
                     "reason": (
-                        "结束等待前请使用 run_command(WaitMsBeforeAsync=500, IsDaemon=false) 运行 "
-                        f"`{_ctl_cmd('mail watch')}` 挂起一次性信箱监听，以便后续零敲键唤醒。"
+                        f"信箱仍有未领取的新信件，请先运行 `{_ctl_cmd('mail claim')}` 查看并处理；"
+                        f"领信后若无活跃监听，请立即后台挂起 `{_ctl_cmd('mail watch')}` 保持任务期可随时唤醒。"
+                    ),
+                }
+            if not wb.is_watcher_active(root, emp_id, gen):
+                return {
+                    "decision": "continue",
+                    "reason": (
+                        "挂起等待 subagent / Swarm 成员或空闲等信前，请先使用 "
+                        "run_command(WaitMsBeforeAsync=500, IsDaemon=false) 运行 "
+                        f"`{_ctl_cmd('mail watch')}` 挂起一次性信箱监听，确保任务期间与空闲时都能被秘书零敲键唤醒。"
                     ),
                 }
     except (OSError, PermissionError, ValueError):

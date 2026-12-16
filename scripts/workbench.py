@@ -251,7 +251,7 @@ def _validate_messages(messages: dict) -> None:
             raise ValueError("Invalid ledger message field: seq")
         if type(msg.get("createdAt")) not in (int, float):
             raise ValueError("Invalid ledger message field: createdAt")
-        for opt_nullable_str in ("grant", "idempotencyKey"):
+        for opt_nullable_str in ("idempotencyKey",):
             if opt_nullable_str in msg:
                 val = msg[opt_nullable_str]
                 if val is not None and (not isinstance(val, str) or "\0" in val):

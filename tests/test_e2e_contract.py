@@ -147,30 +147,28 @@ class TestE2EContract(unittest.TestCase):
             layout.ENV_GENERATION: emp_gen, "ANTIGRAVITY_CONVERSATION_ID": emp_cid,
         }
 
-        # 4. Secretary sends task with natural-language grant.
+        # 4. Secretary sends task.
         task_text = "只读核验提交并汇报 [TASK_SENTINEL_E2E]"
-        grant_text = "允许运行单元测试，禁止修改文件或推送 [GRANT_SENTINEL_E2E]"
-        rc, res, raw_send = self._ctl("mail", "send", "--to", emp_id, "--text", task_text, "--grant", grant_text, env=sec_env)
+        rc, res, raw_send = self._ctl("mail", "send", "--to", emp_id, "--text", task_text, env=sec_env)
         self.assertEqual(rc, 0, res)
-        for s in (task_text, grant_text):
-            self.assertNotIn(s, raw_reg)
-            self.assertNotIn(s, raw_send)
+        self.assertNotIn(task_text, raw_reg)
+        self.assertNotIn(task_text, raw_send)
         self.assertNotIn(emp_gen, raw_send)
 
-        # 5. Employee PreInvocation binds CID & wakes; mail claim receives grant.
+        # 5. Employee PreInvocation binds CID & wakes; mail claim receives task.
         emp_pre = self._hook({
             "hookEventName": "PreInvocation", "conversationId": emp_cid, "rootConversationId": emp_cid,
             "cwd": emp_cwd, "artifactDirectoryPath": str(self.art), "invocationNum": 0, "lastUserInput": "start",
         }, env=emp_env)
         self.assertIn("mail claim", emp_pre["injectSteps"][0]["systemMessage"]["systemMessage"])
-        for s in (task_text, grant_text, emp_gen):
+        for s in (task_text, emp_gen):
             self.assertNotIn(s, json.dumps(emp_pre))
 
         rc, res, _ = self._ctl("mail", "claim", cwd=emp_cwd, env=emp_env)
         self.assertEqual((rc, len(res["data"]["messages"])), (0, 1))
-        self.assertEqual((res["data"]["messages"][0]["text"], res["data"]["messages"][0]["grant"]), (task_text, grant_text))
+        self.assertEqual(res["data"]["messages"][0]["text"], task_text)
 
-        # 6. Secretary watches; employee replies (no grant) -> sub-second wake, zero leak.
+        # 6. Secretary watches; employee replies -> sub-second wake, zero leak.
         sec_watch = subprocess.Popen(
             [sys.executable, "-B", CTL, "mail", "watch", "--timeout", "10", "--poll-interval", "1"],
             cwd=self.root, env={"PATH": self.stub_path, **sec_env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -185,7 +183,7 @@ class TestE2EContract(unittest.TestCase):
         self.assertEqual(sec_watch.returncode, 0, sw_err)
         self.assertLess(time.monotonic() - t0, 1.0)
         self.assertEqual(json.loads(sw_out)["data"]["status"], "mail_arrived")
-        for s in (reply_text, task_text, grant_text, emp_gen):
+        for s in (reply_text, task_text, emp_gen):
             self.assertNotIn(s, sw_out)
 
         # 7. Employee hangs background mail watch -> Stop hook allows idle exit.
@@ -205,7 +203,6 @@ class TestE2EContract(unittest.TestCase):
         # 8. Secretary claims reply, records project/PR, writes note, renders and verifies views.
         rc, res, _ = self._ctl("mail", "claim", env=sec_env)
         self.assertEqual((rc, res["data"]["messages"][0]["text"]), (0, reply_text))
-        self.assertNotIn("grant", res["data"]["messages"][0])
         self.assertEqual(self._ctl("record", "project", "--id", "repo", "--path", str(self.repo), "--remote", "origin")[0], 0)
         self.assertEqual(self._ctl(
             "record", "pr", "--key", "org/repo#7", "--state", "OPEN", "--title", "E2E PR",
@@ -290,7 +287,6 @@ class TestE2EContract(unittest.TestCase):
 
         # 1b. One-stop `employee launch` creates detached worktree, registers, mails & launches in one txn.
         task_text = "一站式派发核验任务 [LAUNCH_TASK_SENTINEL]"
-        grant_text = "允许运行测试，禁止改写 git 历史 [LAUNCH_GRANT_SENTINEL]"
         ino_l_pre, ino_d_pre = ledger_path.stat().st_ino, dash_path.stat().st_ino
         rc, launch_res, raw_launch = self._ctl(
             "employee", "launch",
@@ -301,13 +297,12 @@ class TestE2EContract(unittest.TestCase):
             "--ref", "main",
             "--auto",
             "--text", task_text,
-            "--grant", grant_text,
             env={**sec_env, "STUB_AGY_OUT": str(self.stub_out), "STUB_REX_OUT": str(rex_out_path)},
         )
         self.assertEqual(rc, 0, raw_launch)
         self.assertEqual(set(launch_res["data"].keys()), {"id", "cwd", "blockId", "mail"})
         self.assertEqual(launch_res["data"]["blockId"], "blk-e2e-1")
-        for forbidden in ("argv", "generation", task_text, grant_text):
+        for forbidden in ("argv", "generation", task_text):
             self.assertNotIn(forbidden, raw_launch)
         self.assertNotEqual(ledger_path.stat().st_ino, ino_l_pre)
         self.assertNotEqual(dash_path.stat().st_ino, ino_d_pre)
@@ -360,7 +355,7 @@ class TestE2EContract(unittest.TestCase):
         self.assertIn("preloaded:", emp_msg)
         self.assertIn("employee.md", emp_msg)
         self.assertIn("mail claim", emp_msg)
-        for secret in (task_text, grant_text, emp_gen):
+        for secret in (task_text, emp_gen):
             self.assertNotIn(secret, pre_lines[0])
 
         steady_out = self._hook({
@@ -370,10 +365,10 @@ class TestE2EContract(unittest.TestCase):
         }, env=emp_env)
         self.assertEqual(steady_out, {})
 
-        # 3. Employee claims task + grant, replies, and secretary does zero-read CAS note write via snapshot rev.
+        # 3. Employee claims task, replies, and secretary does zero-read CAS note write via snapshot rev.
         rc, claim_res, _ = self._ctl("mail", "claim", cwd=emp_cwd, env=emp_env)
         self.assertEqual((rc, len(claim_res["data"]["messages"])), (0, 1))
-        self.assertEqual((claim_res["data"]["messages"][0]["text"], claim_res["data"]["messages"][0]["grant"]), (task_text, grant_text))
+        self.assertEqual(claim_res["data"]["messages"][0]["text"], task_text)
 
         reply_text = "launch 闭环核验通过 [LAUNCH_REPLY_SENTINEL]"
         self.assertEqual(self._ctl("mail", "send", "--text", reply_text, cwd=emp_cwd, env=emp_env)[0], 0)
@@ -460,6 +455,93 @@ class TestE2EContract(unittest.TestCase):
             targets.extend(p for p in folder.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc")
         for path in targets:
             self.assertNotIn("orca", path.read_text(encoding="utf-8").lower(), f"Found 'orca' in {path}")
+
+    def test_employee_mid_task_watch_wake_e2e(self) -> None:
+        sec_cid, emp_cid = "sec-mid-e2e", "emp-mid-e2e"
+        sec_env = {"ANTIGRAVITY_CONVERSATION_ID": sec_cid}
+
+        # 1. Init workbench, activate secretary, register employee, and send initial task.
+        self.assertEqual(self._ctl("init", "--root", str(self.repo))[0], 0)
+        self._hook({
+            "hookEventName": "PreInvocation", "conversationId": sec_cid, "rootConversationId": sec_cid,
+            "cwd": self.root, "artifactDirectoryPath": str(self.art), "invocationNum": 0, "lastUserInput": "/secretary",
+        })
+        emp_dir = self.desk / "worktrees" / "mid-worker"
+        emp_dir.mkdir(parents=True)
+        rc, reg, _ = self._ctl("employee", "register", "--path", str(emp_dir))
+        self.assertEqual(rc, 0)
+        emp_id = reg["data"]["id"]
+        emp_gen = wb.load(self.root)["trees"][emp_id]["generation"]
+        emp_cwd = str(emp_dir)
+        emp_env = {
+            layout.ENV_ROOT: self.root,
+            layout.ENV_ID: emp_id,
+            layout.ENV_GENERATION: emp_gen,
+            "ANTIGRAVITY_CONVERSATION_ID": emp_cid,
+        }
+
+        task_1 = "初步排查目标模块 [TASK_1_SENTINEL]"
+        self.assertEqual(self._ctl("mail", "send", "--to", emp_id, "--text", task_1, env=sec_env)[0], 0)
+
+        # 2. Employee wakes, claims initial mail, and arms mail watch while mid-task (fullyIdle=False).
+        wake_out = self._hook({
+            "hookEventName": "PreInvocation", "conversationId": emp_cid, "rootConversationId": emp_cid,
+            "cwd": emp_cwd, "artifactDirectoryPath": str(self.art), "invocationNum": 0, "lastUserInput": "start",
+        }, env=emp_env)
+        wake_msg = wake_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("mail claim", wake_msg)
+        self.assertIn("mail watch", wake_msg)
+        rc, claim_1, _ = self._ctl("mail", "claim", cwd=emp_cwd, env=emp_env)
+        self.assertEqual((rc, len(claim_1["data"]["messages"])), (0, 1))
+
+        # Stop(fullyIdle=False) without watcher must block and require mail watch.
+        stop_no_watch = self._hook({
+            "hookEventName": "Stop", "conversationId": emp_cid, "rootConversationId": emp_cid,
+            "cwd": emp_cwd, "artifactDirectoryPath": str(self.art),
+            "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "fullyIdle": False,
+        }, env=emp_env)
+        self.assertEqual(stop_no_watch["decision"], "continue")
+        self.assertIn("mail watch", stop_no_watch["reason"])
+
+        # Arm mail watch -> Stop(fullyIdle=False) allows waiting on Swarm/subagents.
+        emp_watch = subprocess.Popen(
+            [sys.executable, "-B", CTL, "mail", "watch", "--timeout", "10", "--poll-interval", "1"],
+            cwd=emp_cwd, env={"PATH": self.stub_path, **emp_env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: (emp_watch.kill(), emp_watch.wait()) if emp_watch.poll() is None else None)
+        self.assertTrue(_wait_watcher(self.root, emp_id, emp_gen))
+        stop_with_watch = self._hook({
+            "hookEventName": "Stop", "conversationId": emp_cid, "rootConversationId": emp_cid,
+            "cwd": emp_cwd, "artifactDirectoryPath": str(self.art),
+            "terminationReason": "NO_TOOL_CALL", "continuationActive": False, "fullyIdle": False,
+        }, env=emp_env)
+        self.assertEqual(stop_with_watch, {})
+
+        # 3. Secretary sends mid-task follow-up -> employee mail watch exits with mail_arrived & zero leak.
+        mid_msg = "补充要求：同步核对边界条件 [MID_TASK_SENTINEL]"
+        self.assertEqual(self._ctl("mail", "send", "--to", emp_id, "--text", mid_msg, env=sec_env)[0], 0)
+        ew_out, ew_err = emp_watch.communicate(timeout=5)
+        self.assertEqual(emp_watch.returncode, 0, ew_err)
+        self.assertIn(json.loads(ew_out)["data"]["status"], ("mail_arrived", "pending_unclaimed"))
+        for secret in (mid_msg, task_1, emp_gen):
+            self.assertNotIn(secret, ew_out)
+
+        # Mid-task PreInvocation on same emp_cid reminds both mail claim & mail watch with zero leak.
+        mid_wake = self._hook({
+            "hookEventName": "PreInvocation", "conversationId": emp_cid, "rootConversationId": emp_cid,
+            "cwd": emp_cwd, "artifactDirectoryPath": str(self.art), "invocationNum": 1, "lastUserInput": "",
+        }, env=emp_env)
+        mid_wake_msg = mid_wake["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("mail claim", mid_wake_msg)
+        self.assertIn("mail watch", mid_wake_msg)
+        mid_wake_json = json.dumps(mid_wake, ensure_ascii=False)
+        for secret in (mid_msg, task_1, "MID_TASK_SENTINEL", "TASK_1_SENTINEL", emp_gen):
+            self.assertNotIn(secret, mid_wake_json)
+
+        # 4. Employee claims mid-task follow-up cleanly.
+        rc, claim_2, _ = self._ctl("mail", "claim", cwd=emp_cwd, env=emp_env)
+        self.assertEqual((rc, len(claim_2["data"]["messages"])), (0, 1))
+        self.assertEqual(claim_2["data"]["messages"][0]["text"], mid_msg)
 
 
 if __name__ == "__main__":

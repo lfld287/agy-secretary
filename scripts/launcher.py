@@ -181,11 +181,10 @@ def _sanitize_error(
     message: str,
     *,
     generation: str | None,
-    grant: str | None,
     text: str | None,
 ) -> str:
     out = message
-    for secret in (generation, grant, text):
+    for secret in (generation, text):
         if isinstance(secret, str) and secret:
             out = out.replace(secret, "[redacted]")
     return out
@@ -212,7 +211,6 @@ def launch(
     agy_args: list[str] | tuple[str, ...] | None = None,
     auto: bool = False,
     rex_session: str | None = None,
-    grant: str | None = None,
     idempotency_key: str | None = None,
     agy_bin: str | None = None,
     rex_bin: str | None = None,
@@ -253,7 +251,7 @@ def launch(
 
     extra_agy_args = employees.expand_agy_args(agy_args, auto=auto)
     employees._merge_settings_args(croot, extra_agy_args)
-    letters.validate_secretary_send(text=text, grant=grant, idempotency_key=idempotency_key)
+    letters.validate_secretary_send(text=text, idempotency_key=idempotency_key)
 
     abs_agy_bin = _resolve_bin("agy", agy_bin)
     abs_rex_bin = _resolve_bin("rex", rex_bin)
@@ -358,7 +356,6 @@ def launch(
             state,
             to=reg["id"],
             text=text,
-            grant=grant,
             idempotency_key=idempotency_key,
             now=now,
         )
@@ -435,7 +432,6 @@ def launch(
         sanitized = _sanitize_error(
             f"{reason} (employee={emp_id}; {retire_note}; {cleanup_note})",
             generation=generation,
-            grant=grant,
             text=text,
         )
         return OSError(sanitized)

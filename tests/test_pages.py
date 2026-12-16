@@ -92,7 +92,7 @@ class PagesTest(unittest.TestCase):
         rel_path = f'worktrees/{pid}/{tid}'
         tree = dict(id=tid, projectId=pid, path='/secret-root/' + rel_path, ref='refs/heads/fix/mail',
                     sourceRepo='github.com/fork/app', status='registered',
-                    grant='secret-grant', generation='secret-generation',
+                    generation='secret-generation',
                     sessionId='secret-session', windowId='secret-window', blockId='secret-block')
         project = dict(id=pid, path='/code/mail-app', remotes=[tree['sourceRepo']])
         mail_activity = {tid: {'received': {'createdAt': 1}, 'sent': {'createdAt': 1, 'claimedAt': 3}}}
@@ -110,7 +110,7 @@ class PagesTest(unittest.TestCase):
     def test_only_registered_addresses_are_current_and_history_is_not_a_warning(self):
         tid = 'f' * 64
         trees = {tid: dict(status='registered', registeredAt=1, path='/private/worktrees/团队/新地址'),
-                 'old': dict(status='retired', retiredAt=2, grant='secret-grant', generation='secret-generation'),
+                 'old': dict(status='retired', retiredAt=2, generation='secret-generation'),
                  'legacy': dict(status='historical', error='old failure')}
         mail_activity = {'old': {'received': {'createdAt': 1, 'returnedAt': 2}}}
         result = pages.render(summary(trees=trees, mailActivity=mail_activity), [])
@@ -122,7 +122,7 @@ class PagesTest(unittest.TestCase):
         for word in (tid, 'worktrees/团队/新地址', '登记时间', '撤销时间', '已退回', 'old failure',
                      'retired', 'historical'):
             self.assertIn(word, staff)
-        for word in ('secret-grant', 'secret-generation', '/private'):
+        for word in ('secret-generation', '/private'):
             self.assertNotIn(word, staff)
 
     def test_employee_watcher_active_optional_projection(self):

@@ -127,29 +127,22 @@ class TestLetters(unittest.TestCase):
         with self.assertRaises(PermissionError):
             letters.claim(self.root, env=self.emp_env, cwd=str(self.wt))
 
-    def test_grant_rules_isolation_and_secret_redaction(self):
-        secret_grant = "You may commit and push to feature branch."
+    def test_isolation_and_secret_redaction(self):
+        secret_text = "Implement fix [SECRET_TEXT_XYZ]"
         receipt = letters.send(
-            self.root, to=self.emp_id, text="Implement fix", grant=secret_grant,
+            self.root, to=self.emp_id, text=secret_text,
             env=self.sec_env, cwd=self.root,
         )
-        self.assertNotIn("grant", receipt)
+        self.assertNotIn("text", receipt)
         self.assertNotIn("generation", receipt)
-        self.assertNotIn(secret_grant, json.dumps(receipt))
+        self.assertNotIn(secret_text, json.dumps(receipt))
         self.assertNotIn(self.emp_gen, json.dumps(receipt))
 
-        # Bad grant types/values rejected.
-        for bad_grant in (True, False, {"push": True}, ["push"], 1, "   ", "bad\0grant"):
-            with self.subTest(bad_grant=bad_grant), self.assertRaises(ValueError):
-                letters.send(self.root, to=self.emp_id, text="x", grant=bad_grant, env=self.sec_env, cwd=self.root)
-
-        # Employee cannot attach grant or message another employee.
-        with self.assertRaises(ValueError):
-            letters.send(self.root, text="report", grant="allow", env=self.emp_env, cwd=str(self.wt))
+        # Employee cannot message another employee.
         with self.assertRaises(ValueError):
             letters.send(self.root, to=self.emp_id, text="self", env=self.emp_env, cwd=str(self.wt))
 
-        # wake returns zero body/grant.
+        # wake returns zero body.
         w1 = letters.wake(self.root, env=self.emp_env, cwd=str(self.wt))
         self.assertEqual(w1, {"wake": True, "count": 1})
         ino_after_wake = _ledger_ino(self.root)
@@ -159,22 +152,20 @@ class TestLetters(unittest.TestCase):
         self.assertEqual(w2, {"wake": False, "count": 0})
         self.assertEqual(_ledger_ino(self.root), ino_after_wake)
 
-        # inbox never exposes grant or generation and is read-only.
+        # inbox never exposes generation and is read-only.
         emp_hist = letters.inbox(self.root, env=self.emp_env, cwd=str(self.wt))
         sec_hist = letters.inbox(self.root, with_actor=self.emp_id, env=self.sec_env, cwd=self.root)
         for hist in (emp_hist, sec_hist):
             dumped = json.dumps(hist)
-            self.assertNotIn(secret_grant, dumped)
             self.assertNotIn(self.emp_gen, dumped)
-            self.assertNotIn("grant", hist["messages"][0])
             self.assertNotIn("generation", hist["messages"][0])
         self.assertEqual(_ledger_ino(self.root), ino_after_wake)
 
-        # claim delivers grant to employee (never generation) and claims once.
+        # claim delivers text to employee (never generation) and claims once.
         claimed = letters.claim(self.root, env=self.emp_env, cwd=str(self.wt))
         self.assertEqual(len(claimed["messages"]), 1)
         msg = claimed["messages"][0]
-        self.assertEqual(msg["grant"], secret_grant)
+        self.assertEqual(msg["text"], secret_text)
         self.assertNotIn("generation", msg)
         ino_after_claim = _ledger_ino(self.root)
 
@@ -182,26 +173,113 @@ class TestLetters(unittest.TestCase):
         self.assertEqual(letters.claim(self.root, env=self.emp_env, cwd=str(self.wt)), {"messages": []})
         self.assertEqual(_ledger_ino(self.root), ino_after_claim)
 
+    def test_legacy_v3_ledger_grant_field_not_projected_by_inbox_or_claim(self):
+        ledger_path = Path(self.root) / ".secretary" / "state" / "ledger.json"
+        payload = json.loads(ledger_path.read_text(encoding="utf-8"))
+        payload["messages"]["m-legacy"] = {
+            "id": "m-legacy",
+            "seq": 1,
+            "sender": "secretary",
+            "to": self.emp_id,
+            "generation": self.emp_gen,
+            "text": "legacy task",
+            "grant": "old grant",
+            "createdAt": 1.0,
+            "claimedAt": None,
+        }
+        payload["messages"]["m-legacy-keyed"] = {
+            "id": "m-legacy-keyed",
+            "seq": 2,
+            "sender": "secretary",
+            "to": self.emp_id,
+            "generation": self.emp_gen,
+            "text": "legacy keyed task",
+            "grant": "old grant 2",
+            "idempotencyKey": "k-legacy",
+            "createdAt": 2.0,
+            "claimedAt": None,
+        }
+        payload["nextSeq"] = 3
+        ledger_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        ledger_path.chmod(0o600)
+
+        # Idempotent retry with same key and implicit dedup without key on legacy records.
+        retry = letters.send(
+            self.root, to=self.emp_id, text="legacy keyed task",
+            idempotency_key="k-legacy", env=self.sec_env, cwd=self.root,
+        )
+        self.assertTrue(retry["duplicate"])
+        self.assertEqual((retry["id"], retry["seq"]), ("m-legacy-keyed", 2))
+        self.assertNotIn("grant", retry)
+        self.assertNotIn("old grant", json.dumps(retry))
+
+        implicit = letters.send(
+            self.root, to=self.emp_id, text="legacy task",
+            env=self.sec_env, cwd=self.root,
+        )
+        self.assertTrue(implicit["duplicate"])
+        self.assertEqual((implicit["id"], implicit["seq"]), ("m-legacy", 1))
+        self.assertNotIn("grant", implicit)
+        self.assertNotIn("old grant", json.dumps(implicit))
+
+        # Conflict on same idempotency key with different text.
+        with self.assertRaises(ValueError):
+            letters.send(
+                self.root, to=self.emp_id, text="legacy keyed edited",
+                idempotency_key="k-legacy", env=self.sec_env, cwd=self.root,
+            )
+
+        emp_hist = letters.inbox(self.root, env=self.emp_env, cwd=str(self.wt))
+        sec_hist = letters.inbox(self.root, with_actor=self.emp_id, env=self.sec_env, cwd=self.root)
+        for hist in (emp_hist, sec_hist):
+            self.assertEqual(len(hist["messages"]), 2)
+            for item in hist["messages"]:
+                self.assertNotIn("grant", item)
+            self.assertNotIn("old grant", json.dumps(hist))
+
+        claimed = letters.claim(self.root, env=self.emp_env, cwd=str(self.wt))
+        self.assertEqual([m["text"] for m in claimed["messages"]], ["legacy task", "legacy keyed task"])
+        for item in claimed["messages"]:
+            self.assertNotIn("grant", item)
+        self.assertNotIn("old grant", json.dumps(claimed))
+
+        # Sending new mail after legacy records and re-reading works cleanly without leaking legacy grant.
+        new_mail = letters.send(
+            self.root, to=self.emp_id, text="new task after legacy",
+            idempotency_key="k-after-legacy", env=self.sec_env, cwd=self.root,
+        )
+        self.assertFalse(new_mail.get("duplicate", False))
+        self.assertEqual(new_mail["seq"], 3)
+        reread_hist = letters.inbox(self.root, env=self.emp_env, cwd=str(self.wt))
+        self.assertEqual(
+            [m["text"] for m in reread_hist["messages"]],
+            ["legacy task", "legacy keyed task", "new task after legacy"],
+        )
+        for item in reread_hist["messages"]:
+            self.assertNotIn("grant", item)
+        self.assertNotIn("old grant", json.dumps(reread_hist))
+        claimed_new = letters.claim(self.root, env=self.emp_env, cwd=str(self.wt))
+        self.assertEqual([m["text"] for m in claimed_new["messages"]], ["new task after legacy"])
+        self.assertNotIn("grant", claimed_new["messages"][0])
+        self.assertNotIn("old grant", json.dumps(claimed_new))
+
     def test_idempotency_explicit_and_implicit_and_conflicts(self):
         r1 = letters.send(
-            self.root, to=self.emp_id, text="task 1", grant="push ok", idempotency_key="k1",
+            self.root, to=self.emp_id, text="task 1", idempotency_key="k1",
             env=self.sec_env, cwd=self.root,
         )
         ino1 = _ledger_ino(self.root)
         r2 = letters.send(
-            self.root, to=self.emp_id, text="task 1", grant="push ok", idempotency_key="k1",
+            self.root, to=self.emp_id, text="task 1", idempotency_key="k1",
             env=self.sec_env, cwd=self.root,
         )
         self.assertTrue(r2["duplicate"])
         self.assertEqual((r2["id"], r2["seq"]), (r1["id"], r1["seq"]))
         self.assertEqual(_ledger_ino(self.root), ino1)
 
-        # Conflict on changed text or omitted/changed grant.
+        # Conflict on changed text.
         with self.assertRaises(ValueError):
-            letters.send(self.root, to=self.emp_id, text="task 1 edited", grant="push ok",
-                         idempotency_key="k1", env=self.sec_env, cwd=self.root)
-        with self.assertRaises(ValueError):
-            letters.send(self.root, to=self.emp_id, text="task 1", grant=None,
+            letters.send(self.root, to=self.emp_id, text="task 1 edited",
                          idempotency_key="k1", env=self.sec_env, cwd=self.root)
 
         # Implicit dedup merges pending identical mail, then allows resend after claim.
@@ -322,33 +400,31 @@ class TestLetters(unittest.TestCase):
         self.assertEqual(results.count({"wake": False, "count": 0}), 5)
 
     def test_apply_secretary_send_and_validation(self):
-        letters.validate_secretary_send(text="hello", grant="read only", idempotency_key="k-1")
+        letters.validate_secretary_send(text="hello", idempotency_key="k-1")
         for bad in ("", "   ", "bad\0text"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 letters.validate_secretary_send(text=bad)
-        with self.assertRaises(ValueError):
-            letters.validate_secretary_send(text="ok", grant="   ")
         with self.assertRaises(ValueError):
             letters.validate_secretary_send(text="ok", idempotency_key="x" * 129)
 
         state = wb.load(self.root)
         r1 = letters.apply_secretary_send(
-            state, to=self.emp_id, text="task", grant="grant-1", idempotency_key="idem-1", now=42.0,
+            state, to=self.emp_id, text="task", idempotency_key="idem-1", now=42.0,
         )
         self.assertFalse(r1["duplicate"])
         self.assertEqual(r1["createdAt"], 42.0)
         self.assertEqual(r1["to"], self.emp_id)
-        self.assertEqual(state["messages"][r1["id"]]["grant"], "grant-1")
+        self.assertEqual(state["messages"][r1["id"]]["text"], "task")
 
         r2 = letters.apply_secretary_send(
-            state, to=self.emp_id, text="task", grant="grant-1", idempotency_key="idem-1", now=99.0,
+            state, to=self.emp_id, text="task", idempotency_key="idem-1", now=99.0,
         )
         self.assertTrue(r2["duplicate"])
         self.assertEqual(r2["id"], r1["id"])
 
         with self.assertRaises(ValueError):
             letters.apply_secretary_send(
-                state, to=self.emp_id, text="changed", grant="grant-1", idempotency_key="idem-1",
+                state, to=self.emp_id, text="changed", idempotency_key="idem-1",
             )
         with self.assertRaises(ValueError):
             letters.apply_secretary_send(state, to="0" * 64, text="unknown")
