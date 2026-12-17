@@ -389,6 +389,42 @@ class TestEmployees(unittest.TestCase):
         self.assertEqual(employees.deactivate_secretary(self.root, "sec-2")["deactivated"], True)
         self.assertIsNone(employees.current_secretary_session(self.root))
 
+    def test_deactivate_secretary_paused_and_clear_semantics(self):
+        employees.activate_secretary(self.root, "sec-p")
+        # Mismatched paused deactivate is a no-op.
+        self.assertEqual(employees.deactivate_secretary(self.root, "sec-other", paused=True), {"deactivated": False})
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-p")
+        self.assertIsNone(wb.load(self.root).get("secretaryPaused"))
+
+        # Matching paused deactivate clears session and records secretaryPaused.
+        res = employees.deactivate_secretary(self.root, "sec-p", paused=True)
+        self.assertEqual(res, {"deactivated": True, "paused": True, "conversationId": "sec-p"})
+        self.assertIsNone(employees.current_secretary_session(self.root))
+        paused_rec = wb.load(self.root).get("secretaryPaused")
+        self.assertIsInstance(paused_rec, dict)
+        self.assertEqual(paused_rec["conversationId"], "sec-p")
+        self.assertIsInstance(paused_rec["pausedAt"], float)
+
+        # Non-paused deactivate while paused clears secretaryPaused and keeps deactivated=False.
+        clear_res = employees.deactivate_secretary(self.root, "sec-any", paused=False)
+        self.assertEqual(clear_res, {"deactivated": False, "clearedPaused": True})
+        self.assertIsNone(wb.load(self.root).get("secretaryPaused"))
+
+        # Calling deactivate again when both are already absent returns {"deactivated": False}.
+        self.assertEqual(employees.deactivate_secretary(self.root, "sec-any"), {"deactivated": False})
+
+        # Activating (including same-session re-entry) clears any stale secretaryPaused.
+        employees.activate_secretary(self.root, "sec-re")
+        wb.mutate(self.root, lambda s: s.update(secretaryPaused={"conversationId": "old", "pausedAt": 1.0}))
+        employees.activate_secretary(self.root, "sec-re")
+        self.assertIsNone(wb.load(self.root).get("secretaryPaused"))
+
+        # Taken-over session: mismatched non-paused deactivate leaves both session and paused untouched.
+        wb.mutate(self.root, lambda s: s.update(secretaryPaused={"conversationId": "stale", "pausedAt": 2.0}))
+        self.assertEqual(employees.deactivate_secretary(self.root, "sec-wrong"), {"deactivated": False})
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-re")
+        self.assertIsNotNone(wb.load(self.root).get("secretaryPaused"))
+
     def test_apply_activate_secretary_and_no_publish_views(self):
         state = {"schemaVersion": layout.SCHEMA_VERSION, "projects": {}, "prs": {}, "trees": {}, "messages": {}, "secretarySession": None}
         s1 = employees.apply_activate_secretary(state, "sec-a")

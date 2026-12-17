@@ -363,19 +363,33 @@ def enter_secretary_and_snapshot(cwd: str, conv_id: str) -> dict[str, Any]:
         session = state.get("secretarySession")
         already_active = session is not None and session.get("conversationId") == conv_id
         has_unnotified = any(m.get("notifiedAt") is None for m in pending_list)
-        if already_active and not has_unnotified:
+        if already_active and not has_unnotified and state.get("secretaryPaused") is None:
             wb_root = os.path.realpath(cwd)
             pending = len(pending_list)
             snapshot = build_snapshot(desk_fd, wb_root, cfg, state, trigger="enter", pending_secretary=pending)
-            return {"status": "ready", "workbenchRoot": wb_root, "snapshot": snapshot, "pending": pending}
+            return {
+                "status": "ready",
+                "workbenchRoot": wb_root,
+                "snapshot": snapshot,
+                "pending": pending,
+                "resumedFromPause": False,
+            }
 
     def _enter(desk_fd: int, cfg: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        was_paused = state.get("secretaryPaused") is not None
         employees.apply_activate_secretary(state, conv_id)
         letters.mark_unnotified_secretary(state)
         pending = len(letters.pending_messages(state, "secretary"))
         wb_root = os.path.realpath(cwd)
-        snapshot = build_snapshot(desk_fd, wb_root, cfg, state, trigger="enter", pending_secretary=pending)
-        return {"status": "ready", "workbenchRoot": wb_root, "snapshot": snapshot, "pending": pending}
+        trigger = "resume" if was_paused else "enter"
+        snapshot = build_snapshot(desk_fd, wb_root, cfg, state, trigger=trigger, pending_secretary=pending)
+        return {
+            "status": "ready",
+            "workbenchRoot": wb_root,
+            "snapshot": snapshot,
+            "pending": pending,
+            "resumedFromPause": was_paused,
+        }
 
     return wb.mutate_with_desk(cwd, _enter, publish=False)
 

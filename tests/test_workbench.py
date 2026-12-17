@@ -256,6 +256,39 @@ class TestWorkbench(unittest.TestCase):
         wb.mutate(self.root, lambda s: s.update(secretarySession=None))
         self.assertIsNone(wb.load(self.root)["secretarySession"])
 
+    def test_secretary_paused_persistence_validation_and_v3_compat(self):
+        wb.init(self.root)
+        # Existing v3 ledger without secretaryPaused loads cleanly.
+        self.assertNotIn("secretaryPaused", wb.load(self.root))
+
+        paused = {"conversationId": "conv-paused-1", "pausedAt": 1700000123.5}
+        wb.mutate(self.root, lambda s: s.update(secretaryPaused=paused))
+        self.assertEqual(wb.load(self.root)["secretaryPaused"], paused)
+
+        invalid_paused = [
+            "conv-paused-1",
+            {},
+            {"conversationId": "", "pausedAt": 1},
+            {"conversationId": "   ", "pausedAt": 1},
+            {"conversationId": "bad\0cid", "pausedAt": 1},
+            {"conversationId": "c", "pausedAt": True},
+            {"conversationId": "c", "pausedAt": "123"},
+            {"conversationId": "c", "pausedAt": float("nan")},
+            {"conversationId": "c", "pausedAt": float("inf")},
+            {"conversationId": "c", "pausedAt": 1, "extra": 2},
+            {"conversationId": "c"},
+        ]
+        for bad in invalid_paused:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                wb.mutate(self.root, lambda s: s.update(secretaryPaused=bad))
+        self.assertEqual(wb.load(self.root)["secretaryPaused"], paused)
+
+        # Explicit None is valid; popping restores omitted form.
+        wb.mutate(self.root, lambda s: s.update(secretaryPaused=None))
+        self.assertIsNone(wb.load(self.root)["secretaryPaused"])
+        wb.mutate(self.root, lambda s: s.pop("secretaryPaused", None))
+        self.assertNotIn("secretaryPaused", wb.load(self.root))
+
     def test_watcher_lock_path_and_cross_process_liveness(self):
         wb.init(self.root)
         sec_lock = wb.watcher_lock_path(self.root, "secretary", GEN32)

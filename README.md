@@ -19,7 +19,7 @@ cd "$HOME/secretary-desk"
 python3 -B <plugin_root>/scripts/secretaryctl.py init
 ```
 
-随后在该目录启动 AGY 并输入 `/secretary` 激活秘书模式（准备清空上下文前可输入 `/secretary pause` 一键落盘收尾并自动停止秘书处理，跳过未领回信并保留在途员工；输入 `/secretary off` 或 `/secretary exit` 即时退出）。
+随后在该目录启动 AGY 并输入 `/secretary` 激活秘书模式（准备清空上下文前可输入 `/secretary pause` 一键落盘收尾并自动停止秘书处理，跳过未领回信并保留在途员工，下次再输 `/secretary` 会自动接着上次会话继续推进；输入 `/secretary off` 或 `/secretary exit` 即时退出）。
 
 ## 日常工作流
 

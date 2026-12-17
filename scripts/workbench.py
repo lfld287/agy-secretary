@@ -71,6 +71,18 @@ def _validate_secretary_session(session: Any) -> None:
         raise ValueError("Invalid secretarySession.activatedAt")
 
 
+def _validate_secretary_paused(paused: Any) -> None:
+    if paused is None:
+        return
+    if not isinstance(paused, dict) or set(paused) != {"conversationId", "pausedAt"}:
+        raise ValueError("Invalid secretaryPaused")
+    cid, ts = paused["conversationId"], paused["pausedAt"]
+    if not isinstance(cid, str) or not cid.strip() or "\0" in cid:
+        raise ValueError("Invalid secretaryPaused.conversationId")
+    if type(ts) not in (int, float) or not math.isfinite(ts):
+        raise ValueError("Invalid secretaryPaused.pausedAt")
+
+
 def _validate_watcher_identity(actor: str, generation: str) -> str:
     if not isinstance(actor, str) or (actor != "secretary" and _HEX64.fullmatch(actor) is None):
         raise ValueError("Expected actor 'secretary' or a 64-char lowercase hex employee id")
@@ -276,6 +288,7 @@ def _validate_ledger(state: dict) -> None:
     if "secretarySession" not in state:
         raise ValueError("Missing ledger field: secretarySession")
     _validate_secretary_session(state["secretarySession"])
+    _validate_secretary_paused(state.get("secretaryPaused"))
 
 
 def _snapshot(sec: int) -> tuple[dict, dict, bytes]:

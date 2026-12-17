@@ -117,6 +117,7 @@ def check_location(root: str, tree: Any) -> None:
 def apply_activate_secretary(state: dict[str, Any], conversation_id: str) -> dict[str, Any]:
     """Bind the single active secretary session in-place, rotating generation on takeover."""
     _require(_nonempty(conversation_id), "Expected a non-empty conversation_id")
+    state.pop("secretaryPaused", None)
     current = state["secretarySession"]
     if current is not None and current["conversationId"] == conversation_id:
         return dict(current)
@@ -139,17 +140,30 @@ def activate_secretary(root: str, conversation_id: str) -> dict[str, Any]:
     return wb.mutate(root, lambda state: apply_activate_secretary(state, conversation_id), publish=False)
 
 
-def deactivate_secretary(root: str, conversation_id: str | None = None) -> dict[str, Any]:
+def deactivate_secretary(root: str, conversation_id: str | None = None, *, paused: bool = False) -> dict[str, Any]:
     """Clear the active secretary session if it matches conversation_id (when given)."""
     if conversation_id is not None:
         _require(_nonempty(conversation_id), "Expected a non-empty conversation_id")
 
     def deactivate(state: dict[str, Any]) -> dict[str, Any]:
         current = state["secretarySession"]
+        if paused:
+            if current is None:
+                return {"deactivated": False}
+            if conversation_id is not None and current["conversationId"] != conversation_id:
+                return {"deactivated": False}
+            state["secretarySession"] = None
+            state["secretaryPaused"] = {
+                "conversationId": current["conversationId"],
+                "pausedAt": time.time(),
+            }
+            return {"deactivated": True, "paused": True, "conversationId": current["conversationId"]}
+
+        if current is not None and conversation_id is not None and current["conversationId"] != conversation_id:
+            return {"deactivated": False}
+        had_paused = state.pop("secretaryPaused", None) is not None
         if current is None:
-            return {"deactivated": False}
-        if conversation_id is not None and current["conversationId"] != conversation_id:
-            return {"deactivated": False}
+            return {"deactivated": False, "clearedPaused": True} if had_paused else {"deactivated": False}
         state["secretarySession"] = None
         return {"deactivated": True, "conversationId": current["conversationId"]}
 
