@@ -107,23 +107,24 @@ def _session_entry(
     return entry
 
 
-def _update_local_session(session_path: str | None, conv_id: str, entry: dict[str, Any] | None) -> None:
+def _update_local_session(session_path: str | None, conv_id: str, entry: dict[str, Any] | None) -> bool:
     if not session_path:
-        return
+        return False
     try:
         data = _read_session_map(session_path)
         if entry is None:
             if conv_id not in data:
-                return
+                return True
             del data[conv_id]
             if not data:
                 os.unlink(session_path)
-                return
+                return True
         else:
             data[conv_id] = entry
         _write_json_atomic(session_path, data)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _safe_display_path(value: str) -> str:
@@ -298,7 +299,7 @@ def _handle_secretary_cmd(
         return _inject("已退出秘书模式。此前的秘书身份与规则均已作废失效，后续按普通对话处理。")
 
     if cmd_arg == "status":
-        wb_root, _, _, pausing, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+        wb_root, prev_max, _, pausing, resuming = _resolve_secretary_root(wb, session_path, conv_id, cwd)
         target = wb_root or cwd
         status, state = _safe_inspect_status(wb, target)
         if status != "ready" or state is None:
@@ -307,6 +308,8 @@ def _handle_secretary_cmd(
         active = session is not None and session.get("conversationId") == conv_id
         pending = len(letters.pending_messages(state, "secretary"))
         if active:
+            if resuming:
+                _update_local_session(session_path, conv_id, _session_entry(target, prev_max, pausing=pausing, resuming=False))
             label = "正在落盘暂停（本会话）" if pausing else "活跃（本会话）"
         elif session:
             label = "已被其他会话接管"
@@ -327,6 +330,8 @@ def _handle_secretary_cmd(
                 reason = f"当前未激活秘书模式（工作台状态：{status}）"
             elif session is not None:
                 reason = "当前会话已非活跃秘书（已被其他会话接管）"
+            elif state.get("secretaryPaused"):
+                return _inject("[agy-secretary] 当前已处于暂停状态（待续跑），无需重复落盘（可安全清空上下文；下次输入 `/secretary` 将自动续跑）。")
             else:
                 reason = "当前未激活秘书模式"
             return _inject(f"[agy-secretary] {reason}，无需落盘，已处于非活跃状态（可安全清空上下文）。")
@@ -337,17 +342,19 @@ def _handle_secretary_cmd(
             if pending > 0
             else "当前信箱无未领员工回信。"
         )
-        if session_path is None:
-            return _inject(
-                f"[agy-secretary] 已进入 `/secretary pause` 落盘收尾（工作台：{_safe_display_path(target)}；命令：`{_ctl_cmd()}`），但当前环境缺少 `artifactDirectoryPath`，无法自动停机：\n"
-                f"1. 请先将尚未落盘的进展与重启后应立即衔接的下一步（交接续跑点）写入对应 `project` / `followup` 笔记，以及用户决定/偏好（`user`）和已核实快照（无新增则跳过；{pending_note}）；\n"
-                "2. 严格禁止调用 `mail claim`、派工（`employee launch`/`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起 `mail watch` 或开启新任务；\n"
-                "3. 落盘完成后请手动执行 `/secretary off` 以退出秘书模式并终止后台监听。"
-            )
-
         steps = _step_count(payload)
         steps_val = steps if steps is not None else prev_max
-        _update_local_session(session_path, conv_id, _session_entry(target, steps_val, pausing=True))
+        if session_path is None or not _update_local_session(
+            session_path, conv_id, _session_entry(target, steps_val, pausing=True)
+        ):
+            cause = "当前环境缺少 `artifactDirectoryPath`" if session_path is None else "本地会话状态文件写入失败"
+            return _inject(
+                f"[agy-secretary] 已进入 `/secretary pause` 落盘收尾（工作台：{_safe_display_path(target)}；命令：`{_ctl_cmd()}`），但{cause}，无法自动停机：\n"
+                f"1. 请先将尚未落盘的进展与重启后应立即衔接的下一步（交接续跑点）写入对应 `project` / `followup` 笔记，以及用户决定/偏好（`user`）和已核实快照（无新增则跳过；{pending_note}）；\n"
+                "2. 严格禁止调用 `mail claim`、派工（`employee launch`/`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起 `mail watch` 或开启新任务；\n"
+                "3. 无法自动停机，请落盘后手动执行 `/secretary off`（注意：手动 `/secretary off` 不会记录暂停标记，下次 `/secretary` 不会自动续跑）。"
+            )
+
         return _inject(
             f"[agy-secretary] 已进入 `/secretary pause` 落盘收尾阶段（工作台：{_safe_display_path(target)}；命令：`{_ctl_cmd()}`；工作台仍保持活跃以完成本轮落盘，本轮结束时 Hook 将自动退出秘书模式并终止后台监听）：\n"
             "1. 立刻将当前进行中任务状态、尚未落盘的重要进展以及重启后应立即衔接的下一步（交接续跑点）写入对应 `project` / `followup` 笔记，并将用户决定/偏好（`user`）及已核实但未记录的 project/PR 快照择要合并写入工作台（无新增内容则跳过写入；如 `viewsStale` 可 `render`）；\n"
@@ -435,6 +442,9 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
                         skill_block = bootstrap.render_skill_block(_PLUGIN_ROOT)
                         if skill_block:
                             parts.append(skill_block)
+            if cleared_resuming:
+                next_steps = steps if (steps is not None and (compacted or steps > prev_max)) else prev_max
+                _update_local_session(session_path, conv_id, _session_entry(wb_root, next_steps, pausing=pausing, resuming=False))
             if pausing:
                 if compacted or new_turn:
                     parts.append(
@@ -443,16 +453,20 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
                         "如需取消暂停请输 `/secretary on`，立即退出请输 `/secretary off`。"
                     )
             else:
+                if resuming and compacted:
+                    parts.append(
+                        "[agy-secretary] 当前仍在 `/secretary pause` 自动续跑回合内：请结合上方重注入的快照与相关笔记交接续跑点继续自主推进；"
+                        f"若有未领回信请先 `{_ctl_cmd('mail claim')}`，若仍有在途员工待回报请在停机前先用 `run_command(WaitMsBeforeAsync=500, IsDaemon=false)` 后台挂起一次性 `{_ctl_cmd('mail watch')}`。"
+                    )
                 wake_res = letters.wake(wb_root, cwd=cwd or wb_root, conversation_id=conv_id)
                 if wake_res.get("wake"):
                     n = int(wake_res.get("count", 1))
                     parts.append(f"[agy-secretary] 秘书信箱有 {n} 封员工新回信，请运行 `{_ctl_cmd('mail claim')}` 查看并处理。")
-            if newly_attached:
-                _update_local_session(session_path, conv_id, _session_entry(wb_root, steps or 0, pausing=pausing, resuming=resuming))
-            elif steps is not None and (compacted or steps > prev_max):
-                _update_local_session(session_path, conv_id, _session_entry(wb_root, steps, pausing=pausing, resuming=resuming))
-            elif cleared_resuming:
-                _update_local_session(session_path, conv_id, _session_entry(wb_root, prev_max, pausing=pausing, resuming=False))
+            if not cleared_resuming:
+                if newly_attached:
+                    _update_local_session(session_path, conv_id, _session_entry(wb_root, steps or 0, pausing=pausing, resuming=resuming))
+                elif steps is not None and (compacted or steps > prev_max):
+                    _update_local_session(session_path, conv_id, _session_entry(wb_root, steps, pausing=pausing, resuming=resuming))
             return _inject("\n\n".join(parts)) if parts else {}
 
         if event == "Stop" and payload.get("terminationReason") == "NO_TOOL_CALL" and _not_continuing(payload):
@@ -466,18 +480,31 @@ def _handle_secretary(event: str, payload: dict[str, Any], cmd_arg: str | None, 
                 _update_local_session(session_path, conv_id, None)
                 return {}
             if letters.pending_messages(state, "secretary"):
-                return {"decision": "continue", "reason": f"秘书信箱仍有未领取的员工回信，请先运行 `{_ctl_cmd('mail claim')}` 查看。"}
+                reason = f"秘书信箱仍有未领取的员工回信，请先运行 `{_ctl_cmd('mail claim')}` 查看。"
+                if resuming:
+                    steps = _step_count(payload)
+                    next_steps = max(prev_max, steps) if steps is not None else prev_max
+                    _update_local_session(session_path, conv_id, _session_entry(wb_root, next_steps, pausing=False, resuming=False))
+                    has_active_employees = any(wb.is_tree_registered(t) for t in state["trees"].values())
+                    if has_active_employees and not wb.is_watcher_active(wb_root, "secretary", session["generation"]):
+                        reason += (
+                            "领信处理完后若仍有待回报的在途员工且无活跃监听，"
+                            f"请先用 `run_command(WaitMsBeforeAsync=500, IsDaemon=false)` 后台挂起一次性 `{_ctl_cmd('mail watch')}` 再停机。"
+                        )
+                return {"decision": "continue", "reason": reason}
             if resuming:
                 steps = _step_count(payload)
                 next_steps = max(prev_max, steps) if steps is not None else prev_max
-                _update_local_session(session_path, conv_id, _session_entry(wb_root, next_steps, pausing=False, resuming=False))
+                if not _update_local_session(session_path, conv_id, _session_entry(wb_root, next_steps, pausing=False, resuming=False)):
+                    return {}
                 has_active_employees = any(wb.is_tree_registered(t) for t in state["trees"].values())
                 if has_active_employees and not wb.is_watcher_active(wb_root, "secretary", session["generation"]):
                     return {
                         "decision": "continue",
                         "reason": (
-                            "本次为 `/secretary pause` 恢复续跑且工作台仍有在途员工，但后台 `mail watch` 尚未挂起。"
-                            f"请先用 `run_command(WaitMsBeforeAsync=500, IsDaemon=false)` 后台挂起一次性 `{_ctl_cmd('mail watch')}` 等信后再停机。"
+                            "本次为 `/secretary pause` 恢复续跑，工作台仍有已登记员工且后台 `mail watch` 尚未挂起；"
+                            f"若仍有待回报任务，请先用 `run_command(WaitMsBeforeAsync=500, IsDaemon=false)` 后台挂起一次性 `{_ctl_cmd('mail watch')}` 等信后再停机"
+                            "（若全部事项已完结，请直接说明）。"
                         ),
                     }
     except (OSError, PermissionError, ValueError):

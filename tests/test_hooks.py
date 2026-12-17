@@ -1053,7 +1053,7 @@ class TestHooks(unittest.TestCase):
         self.assertNotIn("自动恢复重启", enter_msg)
         self.assertNotIn("resuming", json.loads(session_file.read_text(encoding="utf-8"))["sec-a2"])
 
-        # 2. Pause with pending > 0, resume via /secretary on: mail claim blocks first, then mail watch blocks once.
+        # 2. Pause with pending > 0, resume via /secretary on: first Stop combines mail claim + mail watch and clears resuming.
         letters.send(self.root, to="secretary", text="pending-after-pause", env=self.emp_env, cwd=str(self.wt), conversation_id="emp-res")
         _run_hook(self._payload("PreInvocation", cid="sec-a2", invocationNum=0, lastUserInput="/secretary pause", stepCount=7))
         _run_hook(self._payload("Stop", cid="sec-a2", terminationReason="NO_TOOL_CALL", continuationActive=False))
@@ -1067,18 +1067,17 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(res_msg_p.count("mail claim"), 1)
         self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-a3"]["resuming"])
 
-        # Stop while mail unclaimed -> blocked for mail claim, and resuming stays True.
+        # First Stop while mail unclaimed -> combines mail claim + mail watch guidance and clears resuming.
         rc, out, _ = _run_hook(self._payload("Stop", cid="sec-a3", terminationReason="NO_TOOL_CALL", continuationActive=False, stepCount=1))
         self.assertEqual(out["decision"], "continue")
         self.assertIn("mail claim", out["reason"])
-        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-a3"]["resuming"])
-
-        # Claim the mail; next Stop now checks mail watch and blocks once.
-        letters.claim(self.root, cwd=self.root, conversation_id="sec-a3")
-        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-a3", terminationReason="NO_TOOL_CALL", continuationActive=False, stepCount=2))
-        self.assertEqual(out["decision"], "continue")
         self.assertIn("mail watch", out["reason"])
         self.assertNotIn("resuming", json.loads(session_file.read_text(encoding="utf-8"))["sec-a3"])
+
+        # Claim the mail; second Stop in same continuation turn (continuationActive=True) is allowed per AGY contract.
+        letters.claim(self.root, cwd=self.root, conversation_id="sec-a3")
+        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-a3", terminationReason="NO_TOOL_CALL", continuationActive=True, stepCount=2))
+        self.assertEqual((rc, out), (0, {}))
 
         # 3. Resume when mail watch IS already active -> Stop allows immediately.
         _run_hook(self._payload("PreInvocation", cid="sec-a3", invocationNum=0, lastUserInput="/secretary pause", stepCount=3))
@@ -1202,6 +1201,141 @@ class TestHooks(unittest.TestCase):
         self.assertIn("已退出秘书模式", out["injectSteps"][0]["systemMessage"]["systemMessage"])
         self.assertIsNone(employees.current_secretary_session(self.root))
         self.assertFalse(session_file.exists())
+
+    def test_secretary_pause_resume_hardening_and_edge_cases(self) -> None:
+        from unittest import mock
+
+        import bootstrap
+        import hook_dispatcher
+
+        session_file = self.art / "scratch" / "secretary_session.json"
+        employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), "emp-hard")
+
+        # (a) Local session write failure: /secretary pause degrades to manual /secretary off; Stop fail-opens on resuming clear failure.
+        rc, _, _ = _run_hook(self._payload("PreInvocation", cid="sec-io", invocationNum=0, lastUserInput="/secretary", stepCount=4))
+        self.assertEqual(rc, 0)
+        with mock.patch.object(hook_dispatcher, "_write_json_atomic", side_effect=OSError("disk full")):
+            out = hook_dispatcher.dispatch_hook(
+                self._payload("PreInvocation", cid="sec-io", invocationNum=0, lastUserInput="/secretary pause", stepCount=5)
+            )
+        io_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("无法自动停机", io_msg)
+        self.assertIn("/secretary off", io_msg)
+        self.assertIn("不会记录暂停标记", io_msg)
+        self.assertNotIn("本轮结束时 Hook 将自动退出", io_msg)
+        self.assertNotIn("pausing", json.loads(session_file.read_text(encoding="utf-8"))["sec-io"])
+
+        # Set up paused -> resumed state, then fail session write during Stop -> fail-open {}.
+        _run_hook(self._payload("PreInvocation", cid="sec-io", invocationNum=0, lastUserInput="/secretary pause", stepCount=6))
+        _run_hook(self._payload("Stop", cid="sec-io", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        _run_hook(self._payload("PreInvocation", cid="sec-io2", invocationNum=0, lastUserInput="/secretary", stepCount=0))
+        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-io2"]["resuming"])
+        with mock.patch.object(hook_dispatcher, "_write_json_atomic", side_effect=OSError("read-only")):
+            stop_out = hook_dispatcher.dispatch_hook(
+                self._payload("Stop", cid="sec-io2", terminationReason="NO_TOOL_CALL", continuationActive=False, stepCount=1)
+            )
+        self.assertEqual(stop_out, {})
+
+        # (b) Same-turn compaction during resume (invocationNum=1, stepCount < prev_max): keeps resuming=True and injects resume reminder.
+        _run_hook(self._payload("PreInvocation", cid="sec-io2", invocationNum=1, lastUserInput="", stepCount=10))
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-io2", invocationNum=1, lastUserInput="", stepCount=2))
+        self.assertEqual(rc, 0)
+        comp_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("trigger: compacted", comp_msg)
+        self.assertIn("自动续跑回合内", comp_msg)
+        saved_comp = json.loads(session_file.read_text(encoding="utf-8"))["sec-io2"]
+        self.assertTrue(saved_comp["resuming"])
+        self.assertEqual(saved_comp["maxObservedSteps"], 2)
+
+        # (c1) Stop omitting stepCount preserves prev_max while clearing resuming.
+        _run_hook(self._payload("PreInvocation", cid="sec-io2", invocationNum=1, lastUserInput="", stepCount=9))
+        stop_no_step = self._payload("Stop", cid="sec-io2", terminationReason="NO_TOOL_CALL", continuationActive=False)
+        stop_no_step.pop("stepCount", None)
+        rc, out, _ = _run_hook(stop_no_step)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["decision"], "continue")
+        self.assertIn("若全部事项已完结，请直接说明", out["reason"])
+        saved_stop = json.loads(session_file.read_text(encoding="utf-8"))["sec-io2"]
+        self.assertNotIn("resuming", saved_stop)
+        self.assertEqual(saved_stop["maxObservedSteps"], 9)
+
+        # (c2) PreInvocation omitting invocationNum clears resuming (new turn), and Stop with stepCount < prev_max preserves prev_max.
+        _run_hook(self._payload("PreInvocation", cid="sec-io2", invocationNum=0, lastUserInput="/secretary pause", stepCount=10))
+        _run_hook(self._payload("Stop", cid="sec-io2", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        _run_hook(self._payload("PreInvocation", cid="sec-noinv", invocationNum=0, lastUserInput="/secretary", stepCount=5))
+        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-noinv"]["resuming"])
+        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-noinv", terminationReason="NO_TOOL_CALL", continuationActive=False, stepCount=2))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["decision"], "continue")
+        saved_low = json.loads(session_file.read_text(encoding="utf-8"))["sec-noinv"]
+        self.assertNotIn("resuming", saved_low)
+        self.assertEqual(saved_low["maxObservedSteps"], 5)
+
+        _run_hook(self._payload("PreInvocation", cid="sec-noinv", invocationNum=0, lastUserInput="/secretary pause", stepCount=6))
+        _run_hook(self._payload("Stop", cid="sec-noinv", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        _run_hook(self._payload("PreInvocation", cid="sec-noinv2", invocationNum=0, lastUserInput="/secretary", stepCount=0))
+        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-noinv2"]["resuming"])
+        no_inv_payload = self._payload("PreInvocation", cid="sec-noinv2", lastUserInput="hi", stepCount=3)
+        no_inv_payload.pop("invocationNum", None)
+        rc, out, _ = _run_hook(no_inv_payload)
+        self.assertEqual((rc, out), (0, {}))
+        saved_noinv = json.loads(session_file.read_text(encoding="utf-8"))["sec-noinv2"]
+        self.assertNotIn("resuming", saved_noinv)
+        self.assertEqual(saved_noinv["maxObservedSteps"], 3)
+
+        # (c3) /secretary status clears resuming while preserving maxObservedSteps.
+        _run_hook(self._payload("PreInvocation", cid="sec-noinv2", invocationNum=0, lastUserInput="/secretary pause", stepCount=4))
+        _run_hook(self._payload("Stop", cid="sec-noinv2", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        _run_hook(self._payload("PreInvocation", cid="sec-st", invocationNum=0, lastUserInput="/secretary", stepCount=5))
+        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-st"]["resuming"])
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-st", invocationNum=0, lastUserInput="/secretary status", stepCount=6))
+        self.assertEqual(rc, 0)
+        self.assertIn("活跃（本会话）", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        saved_st = json.loads(session_file.read_text(encoding="utf-8"))["sec-st"]
+        self.assertNotIn("resuming", saved_st)
+        self.assertEqual(saved_st["maxObservedSteps"], 5)
+
+        # (d) Repeated /secretary pause when already paused preserves secretaryPaused and reports 已处于暂停状态（待续跑）.
+        _run_hook(self._payload("PreInvocation", cid="sec-st", invocationNum=0, lastUserInput="/secretary pause", stepCount=7))
+        _run_hook(self._payload("Stop", cid="sec-st", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        paused_before = wb.load(self.root).get("secretaryPaused")
+        self.assertIsNotNone(paused_before)
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-dup", invocationNum=0, lastUserInput="/secretary pause", stepCount=0))
+        self.assertEqual(rc, 0)
+        dup_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("当前已处于暂停状态（待续跑）", dup_msg)
+        self.assertIn("/secretary", dup_msg)
+        self.assertEqual(wb.load(self.root).get("secretaryPaused"), paused_before)
+
+        # (f) Missing artifactDirectoryPath: /secretary still consumes secretaryPaused (trigger: resume) and Stop fail-opens.
+        no_art_enter = self._payload("PreInvocation", cid="sec-noart2", invocationNum=0, lastUserInput="/secretary", stepCount=0)
+        del no_art_enter["artifactDirectoryPath"]
+        rc, out, _ = _run_hook(no_art_enter)
+        self.assertEqual(rc, 0)
+        self.assertIn("trigger: resume", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIsNone(wb.load(self.root).get("secretaryPaused"))
+        no_art_stop = self._payload("Stop", cid="sec-noart2", terminationReason="NO_TOOL_CALL", continuationActive=False, stepCount=1)
+        del no_art_stop["artifactDirectoryPath"]
+        rc, out, _ = _run_hook(no_art_stop)
+        self.assertEqual((rc, out), (0, {}))
+
+        # (e) Mid-pause takeover by another session: old session Stop does NOT write secretaryPaused and cleans local session.
+        _run_hook(self._payload("PreInvocation", cid="sec-oldp", invocationNum=0, lastUserInput="/secretary", stepCount=2))
+        _run_hook(self._payload("PreInvocation", cid="sec-oldp", invocationNum=0, lastUserInput="/secretary pause", stepCount=3))
+        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-oldp"]["pausing"])
+        employees.activate_secretary(self.root, "sec-taker")
+        rc, out, _ = _run_hook(self._payload("Stop", cid="sec-oldp", terminationReason="NO_TOOL_CALL", continuationActive=False, stepCount=4))
+        self.assertEqual((rc, out), (0, {}))
+        self.assertIsNone(wb.load(self.root).get("secretaryPaused"))
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-taker")
+        self.assertFalse(session_file.exists())
+
+        # (g) enter_secretary_and_snapshot when already_active with stale secretaryPaused bypasses fast path and clears it.
+        wb.mutate(self.root, lambda s: s.update(secretaryPaused={"conversationId": "stale-p", "pausedAt": 1.0}))
+        snap_res = bootstrap.enter_secretary_and_snapshot(self.root, "sec-taker")
+        self.assertTrue(snap_res["resumedFromPause"])
+        self.assertIn("trigger: resume", snap_res["snapshot"])
+        self.assertIsNone(wb.load(self.root).get("secretaryPaused"))
 
     def test_snapshot_topic_revision_and_cas_write(self) -> None:
         import notes

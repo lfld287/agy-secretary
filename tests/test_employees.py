@@ -405,6 +405,10 @@ class TestEmployees(unittest.TestCase):
         self.assertEqual(paused_rec["conversationId"], "sec-p")
         self.assertIsInstance(paused_rec["pausedAt"], float)
 
+        # Repeated paused deactivate while already paused is a no-op and preserves secretaryPaused.
+        self.assertEqual(employees.deactivate_secretary(self.root, "sec-p", paused=True), {"deactivated": False})
+        self.assertEqual(wb.load(self.root).get("secretaryPaused"), paused_rec)
+
         # Non-paused deactivate while paused clears secretaryPaused and keeps deactivated=False.
         clear_res = employees.deactivate_secretary(self.root, "sec-any", paused=False)
         self.assertEqual(clear_res, {"deactivated": False, "clearedPaused": True})
