@@ -9,6 +9,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _PLUGIN_ROOT = os.path.dirname(_SCRIPT_DIR)
 _CTL_PATH = os.path.join(_SCRIPT_DIR, "secretaryctl.py")
 _SKILL_PATH = os.path.join(_PLUGIN_ROOT, "skills", "secretary", "SKILL.md")
+_TIDY_DOC_PATH = os.path.join(_PLUGIN_ROOT, "skills", "secretary", "references", "tidy.md")
 
 _EMP_ENV_KEYS = ("AGY_SECRETARY_ROOT", "AGY_SECRETARY_ID", "AGY_SECRETARY_GENERATION")
 _CMD_PREFIXES = ("/secretary", "/agy-secretary:secretary")
@@ -287,8 +288,8 @@ def _handle_secretary_cmd(
     wb: Any, employees: Any, letters: Any, cmd_arg: str,
     payload: dict[str, Any], session_path: str | None, conv_id: str, cwd: str,
 ) -> dict[str, Any]:
-    if cmd_arg not in ("", "on", "pause", "off", "exit", "status"):
-        return _inject("[agy-secretary] 仅支持 `/secretary`、`/secretary on`、`/secretary pause`、`/secretary status`、`/secretary off`、`/secretary exit`。")
+    if cmd_arg not in ("", "on", "pause", "tidy", "off", "exit", "status"):
+        return _inject("[agy-secretary] 仅支持 `/secretary`、`/secretary on`、`/secretary pause`、`/secretary tidy`、`/secretary status`、`/secretary off`、`/secretary exit`。")
 
     if cmd_arg in ("off", "exit"):
         wb_root, _, _, _, _ = _resolve_secretary_root(wb, session_path, conv_id, cwd)
@@ -362,6 +363,64 @@ def _handle_secretary_cmd(
             "3. 严格禁止派工（`employee launch`/`employee register`/`mail send`/`rex run`）、回收员工（`employee retire`）、挂起后台 `mail watch` 或开启新调查/新任务；\n"
             "4. 完成后向用户简明汇报：已落盘清单（或说明无需新增落盘）、待领回信数（若有）与在途员工继续运行状态，并明确告知「本轮结束后将自动停止秘书处理，可安全清空上下文；下次输入 `/secretary` 重启时将自动接着本次工作继续推进」。"
         )
+
+    if cmd_arg == "tidy":
+        wb_root, prev_max, from_local, pausing, resuming = _resolve_secretary_root(wb, session_path, conv_id, cwd)
+        target = wb_root or cwd
+        status, state = _safe_inspect_status(wb, target)
+        session = state.get("secretarySession") if status == "ready" and state is not None else None
+        if status != "ready" or state is None or session is None or session.get("conversationId") != conv_id:
+            _update_local_session(session_path, conv_id, None)
+            if status != "ready" or state is None:
+                return _inject(f"[agy-secretary] 当前未激活秘书模式（工作台状态：{status}），无法执行 `/secretary tidy`。请先在有效工作台输入 `/secretary` 激活。")
+            if session is not None:
+                return _inject("[agy-secretary] 当前会话已非活跃秘书（已被其他会话接管），已拒绝执行 `/secretary tidy`。")
+            if state.get("secretaryPaused"):
+                return _inject("[agy-secretary] 当前秘书处于暂停状态（待续跑），无法执行 `/secretary tidy`。请先输入 `/secretary` 恢复后再执行。")
+            return _inject("[agy-secretary] 当前未激活秘书模式，无法执行 `/secretary tidy`。请先输入 `/secretary` 激活。")
+
+        if pausing:
+            return _inject(
+                "[agy-secretary] 当前正处于 `/secretary pause` 落盘收尾中，已拒绝执行 `/secretary tidy`。"
+                "请先完成落盘停机，或输入 `/secretary on` 取消暂停后再执行。"
+            )
+
+        steps = _step_count(payload)
+        compacted = from_local and steps is not None and steps < prev_max
+        next_steps = steps if (steps is not None and (not from_local or compacted or steps > prev_max)) else prev_max
+        if not from_local or resuming or (steps is not None and next_steps != prev_max):
+            _update_local_session(session_path, conv_id, _session_entry(target, next_steps, pausing=False, resuming=False))
+
+        active_employees = sum(1 for t in state["trees"].values() if wb.is_tree_registered(t))
+        pending = len(letters.pending_messages(state, "secretary"))
+        parts: list[str] = []
+        if not from_local or compacted:
+            parts.append(_identity_block(target))
+        pending_step = (
+            f"1. 秘书信箱有 {pending} 封未领员工回信，请先运行 `{_ctl_cmd('mail claim')}` 领取并核对；\n"
+            if pending > 0
+            else "1. 当前信箱无未领员工回信；\n"
+        )
+        if active_employees == 0:
+            worker_step = (
+                f"2. 当前无在途登记员工（0 名），跳过员工盘点与换班；请先阅读 `{_TIDY_DOC_PATH}`（第 5 节），"
+                f"结合 `{_ctl_cmd('view')}` 与只读 `git`/`gh` 命令盘点工作台 `worktrees/` 下是否存在已合入且干净的工作树；\n"
+                "3. 若发现可清理候选，须逐条列出每个候选 worktree 让用户分别确认，并在执行每条 `git worktree remove` 前按第 5 节复核无在途占用且分支/`HEAD`/干净状态未漂移（绝不默认打包全删、绝不擅自删除），最后向用户汇总结果。"
+            )
+        else:
+            worker_step = (
+                f"2. 当前有 {active_employees} 名在途登记员工，请先阅读 `{_TIDY_DOC_PATH}` 并运行 `{_ctl_cmd('view')}` 盘点现状，"
+                "由你综合判断每名员工归入 `idle`、`handoff`（工作中且上下文 >= 70%）或 `keep`（< 70%）：仅明确空闲且无风险的 `idle` 员工可直接 `retire --close-block`；"
+                "工作中且 >= 70% 的 `handoff` 候选严禁未经用户同意直接停写/换班，须先逐个列出请用户确认；\n"
+                "3. 盘点后按第 5 节用 `view` 与只读 `git`/`gh` 命令盘点 `worktrees/` 下已合入且干净的工作树，须逐条列出每个候选 worktree 让用户分别确认后再清理（绝不默认打包全删、绝不擅自删除）；\n"
+                f"4. 盘点完成后一并汇报「已关掉的空闲员工」「待逐个确认是否 reset 的工作中员工（>=70%）」「待逐个确认是否清理的已合入 worktree」，仍有在途员工时重挂一次性后台 `{_ctl_cmd('mail watch')}`。"
+            )
+        parts.append(
+            f"[agy-secretary] 已触发 `/secretary tidy` 盘点整理（工作台：{_safe_display_path(target)}；"
+            f"命令：`{_ctl_cmd()}`；规程：`{_TIDY_DOC_PATH}`；在途员工：{active_employees} 名；待领员工回信：{pending} 封）：\n"
+            f"{pending_step}{worker_step}"
+        )
+        return _inject("\n\n".join(parts))
 
     if not os.path.isabs(cwd):
         return _inject("[agy-secretary] 当前目录无效，无法进入秘书模式。")

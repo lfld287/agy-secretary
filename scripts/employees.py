@@ -489,3 +489,82 @@ def bind_coordinator(
         return {"id": emp_id, "conversationId": conversation_id, "bound": False}
 
     return _mutate(root, bind, publish=False)
+
+
+def _valid_rex_id(value: Any, label: str) -> str:
+    _require(
+        isinstance(value, str) and "\0" not in value,
+        f"Expected a non-empty {label} without NUL or leading '-'",
+    )
+    cleaned = value.strip()
+    _require(
+        bool(cleaned) and not cleaned.startswith("-"),
+        f"Expected a non-empty {label} without NUL or leading '-'",
+    )
+    return cleaned
+
+
+def bind_block(
+    root: str,
+    emp_id: str,
+    generation: str,
+    block_id: str,
+    *,
+    session_id: str | None = None,
+    window_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist rex blockId (and optional sessionId/windowId) without republishing views."""
+    require_secretary(root)
+    _require(_is_hex64(emp_id), "Expected a 64-hex employee id")
+    _require(_is_hex32(generation), "Expected a 32-hex employee generation")
+    blk = _valid_rex_id(block_id, "block_id")
+    sid = _valid_rex_id(session_id, "session_id") if session_id is not None else None
+    wid = _valid_rex_id(window_id, "window_id") if window_id is not None else None
+
+    def _check(state: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        tree = state["trees"].get(emp_id)
+        _require(
+            isinstance(tree, dict) and tree.get("id") == emp_id and tree.get("generation") == generation,
+            "Unknown employee or generation mismatch",
+        )
+        existing_blk = tree.get("blockId")
+        if existing_blk is not None and existing_blk != blk:
+            raise ValueError("Employee blockId is already bound to another value")
+        existing_sid = tree.get("sessionId")
+        if sid is not None and existing_sid is not None and existing_sid != sid:
+            raise ValueError("Employee sessionId is already bound to another value")
+        existing_wid = tree.get("windowId")
+        if wid is not None and existing_wid is not None and existing_wid != wid:
+            raise ValueError("Employee windowId is already bound to another value")
+        needs_write = (
+            existing_blk != blk
+            or (sid is not None and existing_sid != sid)
+            or (wid is not None and existing_wid != wid)
+        )
+        return tree, needs_write
+
+    def _result(tree: dict[str, Any], bound: bool) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": emp_id, "blockId": blk, "bound": bound}
+        if isinstance(tree.get("sessionId"), str) and tree["sessionId"]:
+            out["sessionId"] = tree["sessionId"]
+        if isinstance(tree.get("windowId"), str) and tree["windowId"]:
+            out["windowId"] = tree["windowId"]
+        return out
+
+    with wb.documents(root) as (_, _, state):
+        tree, needs_write = _check(state)
+        if not needs_write:
+            return _result(tree, False)
+
+    def bind(state: dict[str, Any]) -> dict[str, Any]:
+        tree, needs_write = _check(state)
+        if not needs_write:
+            return _result(tree, False)
+        tree["blockId"] = blk
+        if sid is not None:
+            tree["sessionId"] = sid
+        if wid is not None:
+            tree["windowId"] = wid
+        return _result(tree, True)
+
+    return _mutate(root, bind, publish=False)

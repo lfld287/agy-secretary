@@ -250,7 +250,15 @@ def _cmd_employee_launch(a: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_employee_retire(a: argparse.Namespace) -> dict[str, Any]:
-    return employees.retire(_resolve_root(getattr(a, "workbench", None), allow_employee=False), a.id)
+    root = _resolve_root(getattr(a, "workbench", None), allow_employee=False)
+    if a.close_block:
+        return launcher.retire_and_close(root, a.id)
+    return employees.retire(root, a.id)
+
+
+def _cmd_employee_close_block(a: argparse.Namespace) -> dict[str, Any]:
+    root = _resolve_root(getattr(a, "workbench", None), allow_employee=False)
+    return launcher.close_retired_block(root, a.id)
 
 
 def _cmd_mail_send(a: argparse.Namespace) -> dict[str, Any]:
@@ -346,7 +354,11 @@ def _build_parser() -> _Parser:
     p_elaunch.set_defaults(handler=_cmd_employee_launch)
     p_eret = emp.add_parser("retire", parents=[wb_opt])
     p_eret.add_argument("--id", required=True)
+    p_eret.add_argument("--close-block", action="store_true")
     p_eret.set_defaults(handler=_cmd_employee_retire)
+    p_eclose = emp.add_parser("close-block", parents=[wb_opt])
+    p_eclose.add_argument("--id", required=True)
+    p_eclose.set_defaults(handler=_cmd_employee_close_block)
 
     mail = sub.add_parser("mail", parents=[wb_opt]).add_subparsers(dest="mail_cmd", required=True)
     p_msend = mail.add_parser("send", parents=[wb_opt])

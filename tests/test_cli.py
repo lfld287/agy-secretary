@@ -32,7 +32,16 @@ class TestCLI(unittest.TestCase):
         rex = self.bin_dir / "rex"
         rex.write_text(
             "#!/usr/bin/env python3\n"
-            "import json\n"
+            "import json, os, sys\n"
+            "if sys.argv[1:3] == ['block', 'close']:\n"
+            "    log = os.environ.get('TEST_CLI_REX_CLOSE_LOG')\n"
+            "    if log:\n"
+            "        with open(log, 'w', encoding='utf-8') as fh:\n"
+            "            json.dump({'argv': sys.argv[1:]}, fh)\n"
+            "    if os.environ.get('TEST_CLI_REX_CLOSE_FAIL') == '1':\n"
+            "        sys.stderr.write('cli close err')\n"
+            "        sys.exit(4)\n"
+            "    sys.exit(0)\n"
             "print(json.dumps({'block_ids': ['blk-cli-1']}))\n",
             encoding="utf-8",
         )
@@ -193,6 +202,8 @@ class TestCLI(unittest.TestCase):
             ("init",), ("probe",), ("view",), ("render",), ("notes", "list"),
             ("record", "project", "--id", "x", "--path", str(self.code)),
             ("employee", "register", "--path", str(wt)), ("employee", "retire", "--id", emp_id),
+            ("employee", "retire", "--id", emp_id, "--close-block"),
+            ("employee", "close-block", "--id", emp_id),
         ):
             rc, res, _ = self._run(*cmd, cwd=str(wt), env=emp_env)
             self.assertEqual((rc, res["ok"]), (1, False), f"{cmd}: {res}")
@@ -241,6 +252,49 @@ class TestCLI(unittest.TestCase):
             cwd=res["data"]["cwd"], env=emp_env,
         )
         self.assertEqual((rc, res["ok"]), (1, False))
+
+        # close-block rejects still-registered employee.
+        rc, res, _ = self._run("employee", "close-block", "--id", emp_id, env=sec_env)
+        self.assertEqual((rc, res["ok"]), (1, False))
+
+        # retire --close-block returns exit 0 with returned mail and blockClose even when close fails.
+        close_log = self.base / "cli-close.log"
+        rc, res, _ = self._run(
+            "employee", "retire", "--id", emp_id, "--close-block",
+            env={**sec_env, "TEST_CLI_REX_CLOSE_LOG": str(close_log), "TEST_CLI_REX_CLOSE_FAIL": "1"},
+        )
+        self.assertEqual(rc, 0, res)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["data"]["retired"])
+        self.assertEqual(len(res["data"]["returned"]), 1)
+        self.assertEqual(res["data"]["blockClose"]["reason"], "failed")
+        self.assertEqual(res["data"]["blockClose"]["sessionId"], "s1")
+        self.assertEqual(
+            json.loads(close_log.read_text(encoding="utf-8"))["argv"],
+            ["block", "close", "-s", "s1", "--", "blk-cli-1"],
+        )
+
+        # close-block succeeds on the retired employee.
+        rc, res, _ = self._run(
+            "employee", "close-block", "--id", emp_id,
+            env={**sec_env, "TEST_CLI_REX_CLOSE_LOG": str(close_log)},
+        )
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["id"], emp_id)
+        self.assertEqual(
+            res["data"]["blockClose"],
+            {"attempted": True, "closed": True, "blockId": "blk-cli-1", "reason": "closed"},
+        )
+
+        # Plain retire without --close-block keeps original contract (no blockClose key).
+        rc, res_plain, _ = self._run(
+            "employee", "launch", "--path", "worktrees/launched/w-plain", "--text", "plain",
+            env=sec_env,
+        )
+        self.assertEqual(rc, 0, res_plain)
+        rc, ret_plain, _ = self._run("employee", "retire", "--id", res_plain["data"]["id"], env=sec_env)
+        self.assertEqual(rc, 0, ret_plain)
+        self.assertNotIn("blockClose", ret_plain["data"])
 
     def test_usage_errors_exit_2_and_bodyless_commands_never_read_stdin(self) -> None:
         for cmd in (

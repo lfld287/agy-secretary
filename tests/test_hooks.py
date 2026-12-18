@@ -15,6 +15,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 SCRIPTS = PACKAGE / "scripts"
 CTL_PATH = str(SCRIPTS / "secretaryctl.py")
 SKILL_PATH = str(PACKAGE / "skills" / "secretary" / "SKILL.md")
+TIDY_DOC_PATH = str(PACKAGE / "skills" / "secretary" / "references" / "tidy.md")
 sys.path.insert(0, str(SCRIPTS))
 
 import employees
@@ -1490,6 +1491,172 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(len(topic_lines), 1)
         self.assertIn("rev=-", topic_lines[0])
         self.assertNotIn(rev, snap)
+
+    def test_secretary_tidy_state_matrix(self) -> None:
+        session_file = self.art / "scratch" / "secretary_session.json"
+
+        # 1. Unknown subcommand mentions /secretary tidy while preserving /secretary pause & /secretary exit.
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-tidy-u", invocationNum=0, lastUserInput="/secretary bogus"))
+        self.assertEqual(rc, 0)
+        unknown_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        for token in ("/secretary tidy", "/secretary pause", "/secretary exit"):
+            self.assertIn(token, unknown_msg)
+
+        # 2. Bound employee process (no pending mail) and subagent return {} for both /secretary tidy and /agy-secretary:secretary tidy.
+        employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), "emp-tidy")
+        for cmd in ("/secretary tidy", "/agy-secretary:secretary tidy"):
+            rc, out, _ = _run_hook(
+                self._payload("PreInvocation", cid="emp-tidy", cwd=str(self.wt), invocationNum=0, lastUserInput=cmd),
+                env=self.emp_env,
+            )
+            self.assertEqual((rc, out), (0, {}))
+            rc, out, _ = _run_hook(
+                self._payload("PreInvocation", cid="sub-tidy", root_cid="root-tidy", invocationNum=0, lastUserInput=cmd),
+            )
+            self.assertEqual((rc, out), (0, {}))
+
+        # 3. Missing workbench refuses and clears stale local session.
+        missing = self.base / "missing-tidy"
+        missing.mkdir()
+        session_file.parent.mkdir(parents=True, exist_ok=True)
+        session_file.write_text(json.dumps({"sec-m": {"workbenchRoot": str(missing), "maxObservedSteps": 3}}) + "\n", encoding="utf-8")
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-m", cwd=str(missing), invocationNum=0, lastUserInput="/secretary tidy"))
+        self.assertEqual(rc, 0)
+        self.assertIn("无法执行 `/secretary tidy`", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(session_file.exists())
+
+        # 4. Inactive ready workbench refuses and clears stale local session.
+        session_file.write_text(json.dumps({"sec-inact": {"workbenchRoot": self.root, "maxObservedSteps": 2}}) + "\n", encoding="utf-8")
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-inact", invocationNum=0, lastUserInput="/agy-secretary:secretary tidy"))
+        self.assertEqual(rc, 0)
+        self.assertIn("当前未激活秘书模式", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(session_file.exists())
+
+        # 5. Taken over by another session -> clears own local session, refuses, never takes over ledger.
+        _run_hook(self._payload("PreInvocation", cid="sec-old", invocationNum=0, lastUserInput="/secretary", stepCount=3))
+        self.assertTrue(session_file.is_file())
+        employees.activate_secretary(self.root, "sec-other")
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-old", invocationNum=0, lastUserInput="/secretary tidy", stepCount=4))
+        self.assertEqual(rc, 0)
+        self.assertIn("已被其他会话接管", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(session_file.exists())
+        self.assertEqual(employees.current_secretary_session(self.root)["conversationId"], "sec-other")
+
+        # 6. Paused workbench (secretaryPaused set) -> refuses, clears stale local session, NEVER consumes secretaryPaused.
+        _run_hook(self._payload("PreInvocation", cid="sec-other", invocationNum=0, lastUserInput="/secretary pause", stepCount=2))
+        _run_hook(self._payload("Stop", cid="sec-other", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        paused_before = wb.load(self.root).get("secretaryPaused")
+        self.assertIsNotNone(paused_before)
+        session_file.write_text(json.dumps({"sec-paused": {"workbenchRoot": self.root, "maxObservedSteps": 1}}) + "\n", encoding="utf-8")
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-paused", invocationNum=0, lastUserInput="/secretary tidy"))
+        self.assertEqual(rc, 0)
+        paused_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("暂停状态", paused_msg)
+        self.assertIn("/secretary", paused_msg)
+        self.assertFalse(session_file.exists())
+        self.assertEqual(wb.load(self.root).get("secretaryPaused"), paused_before)
+
+        # 7. Active session with pausing=True -> refuses and preserves pausing=True.
+        _run_hook(self._payload("PreInvocation", cid="sec-p", invocationNum=0, lastUserInput="/secretary", stepCount=1))
+        _run_hook(self._payload("PreInvocation", cid="sec-p", invocationNum=0, lastUserInput="/secretary pause", stepCount=2))
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-p", invocationNum=0, lastUserInput="/secretary tidy", stepCount=3))
+        self.assertEqual(rc, 0)
+        pausing_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("/secretary pause", pausing_msg)
+        self.assertIn("拒绝执行 `/secretary tidy`", pausing_msg)
+        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-p"]["pausing"])
+
+    def test_secretary_tidy_active_paths_and_isolation(self) -> None:
+        session_file = self.art / "scratch" / "secretary_session.json"
+
+        # Prepare pending mail with a secret sentinel to verify zero-leak.
+        secret_body = "TIDY_SECRET_MAIL_BODY_DO_NOT_LEAK"
+        employees.bind_coordinator(self.root, self.emp_id, self.emp_gen, str(self.wt), "emp-tidy-live")
+        letters.send(self.root, to="secretary", text=secret_body, env=self.emp_env, cwd=str(self.wt), conversation_id="emp-tidy-live")
+
+        # 1. Pause -> resume (resuming=True) -> /secretary tidy clears resuming, updates maxObservedSteps,
+        #    injects workbench/ctl/tidy.md/counts, enforces confirmation gate, and leaks no body or generation.
+        _run_hook(self._payload("PreInvocation", cid="sec-t1", invocationNum=0, lastUserInput="/secretary", stepCount=2))
+        _run_hook(self._payload("PreInvocation", cid="sec-t1", invocationNum=0, lastUserInput="/secretary pause", stepCount=3))
+        _run_hook(self._payload("Stop", cid="sec-t1", terminationReason="NO_TOOL_CALL", continuationActive=False))
+        _run_hook(self._payload("PreInvocation", cid="sec-t2", invocationNum=0, lastUserInput="/secretary", stepCount=1))
+        self.assertTrue(json.loads(session_file.read_text(encoding="utf-8"))["sec-t2"]["resuming"])
+        sec_gen = employees.current_secretary_session(self.root)["generation"]
+
+        rc, out, _ = _run_hook(self._payload("PreInvocation", cid="sec-t2", invocationNum=0, lastUserInput="/secretary tidy", stepCount=5))
+        self.assertEqual(rc, 0)
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("<agy-secretary>", msg)
+        for expected in (
+            self.root, CTL_PATH, TIDY_DOC_PATH, "在途员工：1 名", "待领员工回信：1 封",
+            "mail claim", "view", "git", "逐个", "mail watch",
+        ):
+            self.assertIn(expected, msg)
+        self.assertNotIn("worktree scan", msg)
+        for secret in (secret_body, self.emp_gen, sec_gen):
+            self.assertNotIn(secret, json.dumps(out))
+        rec = json.loads(session_file.read_text(encoding="utf-8"))["sec-t2"]
+        self.assertEqual(rec["maxObservedSteps"], 5)
+        self.assertNotIn("resuming", rec)
+
+        # 2. Compaction (stepCount 2 < maxObservedSteps 5) with /agy-secretary:secretary tidy prepends <agy-secretary>.
+        rc, out_cmp, _ = _run_hook(
+            self._payload("PreInvocation", cid="sec-t2", invocationNum=0, lastUserInput="/agy-secretary:secretary tidy", stepCount=2)
+        )
+        self.assertEqual(rc, 0)
+        cmp_msg = out_cmp["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<agy-secretary>", cmp_msg)
+        self.assertIn(TIDY_DOC_PATH, cmp_msg)
+        self.assertEqual(json.loads(session_file.read_text(encoding="utf-8"))["sec-t2"]["maxObservedSteps"], 2)
+
+        # 3. First auto-attach after init (no local session entry yet) prepends <agy-secretary> and writes local session.
+        employees.activate_secretary(self.root, "sec-t-init")
+        rc, out_att, _ = _run_hook(
+            self._payload("PreInvocation", cid="sec-t-init", invocationNum=0, lastUserInput="/secretary tidy", stepCount=4)
+        )
+        self.assertEqual(rc, 0)
+        att_msg = out_att["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<agy-secretary>", att_msg)
+        self.assertIn(TIDY_DOC_PATH, att_msg)
+        self.assertEqual(json.loads(session_file.read_text(encoding="utf-8"))["sec-t-init"]["maxObservedSteps"], 4)
+
+        # 4. 0 active employees still explicitly prompts reading tidy.md §5 with view + read-only git/gh and confirmation gate.
+        employees.retire(self.root, self.emp_id)
+        rc, out_zero, _ = _run_hook(
+            self._payload("PreInvocation", cid="sec-t-init", invocationNum=0, lastUserInput="/secretary tidy", stepCount=6)
+        )
+        self.assertEqual(rc, 0)
+        zero_msg = out_zero["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("在途员工：0 名", zero_msg)
+        self.assertIn("第 5 节", zero_msg)
+        self.assertIn("view", zero_msg)
+        self.assertIn("git", zero_msg)
+        self.assertIn("逐条", zero_msg)
+        self.assertIn(TIDY_DOC_PATH, zero_msg)
+        self.assertNotIn("worktree scan", zero_msg)
+
+        # 5. Missing artifactDirectoryPath still works cleanly.
+        no_art = self._payload("PreInvocation", cid="sec-t-init", invocationNum=0, lastUserInput="/secretary tidy", stepCount=7)
+        del no_art["artifactDirectoryPath"]
+        rc, out_noart, _ = _run_hook(no_art)
+        self.assertEqual(rc, 0)
+        noart_msg = out_noart["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("<agy-secretary>", noart_msg)
+        self.assertIn("view", noart_msg)
+        self.assertIn("git", noart_msg)
+        self.assertIn(TIDY_DOC_PATH, noart_msg)
+        self.assertNotIn("worktree scan", noart_msg)
+
+        # 6. /secretary tidy does not import bootstrap, desk_ops, or pages.
+        tidy_payload = self._payload("PreInvocation", cid="sec-t-init", invocationNum=0, lastUserInput="/secretary tidy", stepCount=8)
+        probe_code = (
+            f"import json, sys; sys.path.insert(0, {str(SCRIPTS)!r}); import hook_dispatcher; "
+            f"res = hook_dispatcher.dispatch_hook({tidy_payload!r}, env={{}}); "
+            "print(json.dumps({'ok': bool(res.get('injectSteps')), 'forbidden': [m for m in ('bootstrap', 'desk_ops', 'pages') if m in sys.modules]}))"
+        )
+        probe = subprocess.run([sys.executable, "-B", "-c", probe_code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(json.loads(probe.stdout), {"ok": True, "forbidden": []})
 
 
 if __name__ == "__main__":

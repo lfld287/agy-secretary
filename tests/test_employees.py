@@ -521,6 +521,89 @@ class TestEmployees(unittest.TestCase):
         self.assertTrue(callable(employees.check_bind_target))
         self.assertIs(employees._check_bind_target, employees.check_bind_target)
 
+    def test_bind_block_persist_idempotent_conflict_auth_and_retired(self):
+        emp_id = employees.register(self.root, str(self.wt))["id"]
+        gen = wb.load(self.root)["trees"][emp_id]["generation"]
+
+        with mock.patch("workbench.publish_views", wraps=wb.publish_views) as m_pub:
+            res = employees.bind_block(
+                self.root,
+                emp_id,
+                gen,
+                " blk-1 ",
+                session_id=" sess-1 ",
+                window_id=" win-1 ",
+            )
+            self.assertEqual(m_pub.call_count, 0)
+        self.assertEqual(
+            res,
+            {"id": emp_id, "blockId": "blk-1", "sessionId": "sess-1", "windowId": "win-1", "bound": True},
+        )
+        tree = wb.load(self.root)["trees"][emp_id]
+        self.assertEqual(tree["blockId"], "blk-1")
+        self.assertEqual(tree["sessionId"], "sess-1")
+        self.assertEqual(tree["windowId"], "win-1")
+
+        # Idempotent repeat does not rewrite ledger.
+        ino_before = _ledger_ino(self.root)
+        res_same = employees.bind_block(
+            self.root, emp_id, gen, "blk-1", session_id="sess-1", window_id="win-1",
+        )
+        self.assertFalse(res_same["bound"])
+        self.assertEqual(_ledger_ino(self.root), ino_before)
+        res_partial = employees.bind_block(self.root, emp_id, gen, "blk-1")
+        self.assertFalse(res_partial["bound"])
+        self.assertEqual(_ledger_ino(self.root), ino_before)
+
+        # Conflicting values raise ValueError without rewriting ledger.
+        for kwargs in (
+            dict(block_id="blk-other"),
+            dict(block_id="blk-1", session_id="sess-other"),
+            dict(block_id="blk-1", window_id="win-other"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                employees.bind_block(self.root, emp_id, gen, **kwargs)
+        self.assertEqual(_ledger_ino(self.root), ino_before)
+
+        # Invalid arguments and unknown employee/generation mismatch raise ValueError.
+        for args, kwargs in (
+            (("bad-id", gen, "blk-2"), {}),
+            ((emp_id, "bad-gen", "blk-2"), {}),
+            ((emp_id, "0" * 32, "blk-2"), {}),
+            (("f" * 64, gen, "blk-2"), {}),
+            ((emp_id, gen, ""), {}),
+            ((emp_id, gen, "   "), {}),
+            ((emp_id, gen, "-flag"), {}),
+            ((emp_id, gen, "blk\0bad"), {}),
+            ((emp_id, gen, "blk-1"), {"session_id": ""}),
+            ((emp_id, gen, "blk-1"), {"session_id": "-s"}),
+            ((emp_id, gen, "blk-1"), {"session_id": "s\0x"}),
+            ((emp_id, gen, "blk-1"), {"window_id": ""}),
+            ((emp_id, gen, "blk-1"), {"window_id": "-w"}),
+            ((emp_id, gen, "blk-1"), {"window_id": "w\0x"}),
+        ):
+            with self.subTest(args=args, kwargs=kwargs), self.assertRaises(ValueError):
+                employees.bind_block(self.root, *args, **kwargs)
+
+        # Employee environment is rejected by require_secretary.
+        with mock.patch.dict(os.environ, {layout.ENV_ID: emp_id}):
+            with self.assertRaises(ValueError):
+                employees.bind_block(self.root, emp_id, gen, "blk-1")
+
+        # Allowed after employee is retired and even after secretary session rotates.
+        wt2 = self.desk / "worktrees" / "retired-bind"
+        wt2.mkdir(parents=True)
+        emp2 = employees.register(self.root, str(wt2))["id"]
+        gen2 = wb.load(self.root)["trees"][emp2]["generation"]
+        employees.retire(self.root, emp2)
+        employees.activate_secretary(self.root, "other-sec-cid")
+        res2 = employees.bind_block(self.root, emp2, gen2, "blk-retired", session_id="sess-r")
+        self.assertTrue(res2["bound"])
+        tree2 = wb.load(self.root)["trees"][emp2]
+        self.assertEqual(tree2["status"], "retired")
+        self.assertEqual(tree2["blockId"], "blk-retired")
+        self.assertEqual(tree2["sessionId"], "sess-r")
+
 
 if __name__ == "__main__":
     unittest.main()

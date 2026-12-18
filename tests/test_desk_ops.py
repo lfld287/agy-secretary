@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import desk_ops
+import employees
 import layout
 import workbench as wb
 
@@ -140,6 +141,28 @@ class TestDeskOps(unittest.TestCase):
         with self.assertRaises(ValueError):
             desk_ops.record(self.root, kind="project", id="p", path="/p")
         self.assertEqual(wb.load(self.root), before)
+
+    def test_view_exposes_persisted_block_session_and_window_ids(self):
+        employees.activate_secretary(self.root, "sec-view")
+        wt = Path(self.root) / "worktrees" / "view-block"
+        wt.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "sec-view"}):
+            emp_id = employees.register(self.root, str(wt), agy_bin=sys.executable)["id"]
+            gen = wb.load(self.root)["trees"][emp_id]["generation"]
+            employees.bind_block(
+                self.root,
+                emp_id,
+                gen,
+                "blk-view-1",
+                session_id="sess-view-1",
+                window_id="win-view-1",
+            )
+            brief = desk_ops.view(self.root)
+        tree = brief["trees"][emp_id]
+        self.assertEqual(tree["blockId"], "blk-view-1")
+        self.assertEqual(tree["sessionId"], "sess-view-1")
+        self.assertEqual(tree["windowId"], "win-view-1")
+        self.assertNotIn(gen, json.dumps(brief))
 
 
 if __name__ == "__main__":

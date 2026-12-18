@@ -177,6 +177,10 @@ def _rollback_stage1(
     return notes
 
 
+_BLOCK_CLOSE_TIMEOUT = 15.0
+_ERROR_MAX_CHARS = 512
+
+
 def _sanitize_error(
     message: str,
     *,
@@ -188,6 +192,12 @@ def _sanitize_error(
         if isinstance(secret, str) and secret:
             out = out.replace(secret, "[redacted]")
     return out
+
+
+def _truncate_error(message: str, limit: int = _ERROR_MAX_CHARS) -> str:
+    if len(message) <= limit:
+        return message
+    return message[:limit - 1] + "…"
 
 
 def _extract_generation(argv: list[str]) -> str | None:
@@ -476,9 +486,220 @@ def launch(
             preserve_reason="worktree preserved because rex exited 0",
         )
 
-    return {
+    block_id = block_ids[0].strip()
+    raw_sid = parsed.get("session_id")
+    session_id = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else rex_session
+    raw_wid = parsed.get("window_id")
+    window_id = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else None
+
+    result: dict[str, Any] = {
         "id": emp_id,
         "cwd": cwd,
-        "blockId": block_ids[0],
+        "blockId": block_id,
         "mail": mail_meta,
+    }
+    try:
+        assert generation is not None
+        employees.bind_block(
+            croot,
+            emp_id,
+            generation,
+            block_id,
+            session_id=session_id,
+            window_id=window_id,
+        )
+    except Exception as exc:
+        warn = _sanitize_error(
+            f"failed to persist blockId: {exc}",
+            generation=generation,
+            text=text,
+        )
+        print(f"warning: {warn}", file=sys.stderr)
+    return result
+
+
+def close_block(
+    block_id: str | None,
+    *,
+    session_id: str | None = None,
+    rex_bin: str | None = None,
+    timeout: float = _BLOCK_CLOSE_TIMEOUT,
+    generation: str | None = None,
+) -> dict[str, Any]:
+    """Close a rex block outside workbench locks with structured, non-throwing degradation."""
+    _require(
+        isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and math.isfinite(timeout)
+        and timeout > 0,
+        "Expected a positive finite timeout",
+    )
+
+    clean_sid: str | None = None
+    if isinstance(session_id, str) and "\0" not in session_id:
+        stripped_sid = session_id.strip()
+        if stripped_sid and not stripped_sid.startswith("-"):
+            clean_sid = stripped_sid
+
+    def _with_sid(payload: dict[str, Any]) -> dict[str, Any]:
+        if clean_sid is not None and not payload.get("closed"):
+            payload["sessionId"] = clean_sid
+        return payload
+
+    if block_id is None or (isinstance(block_id, str) and not block_id.strip()):
+        return _with_sid({"attempted": False, "closed": False, "reason": "missing_block_id"})
+    if not isinstance(block_id, str) or "\0" in block_id or block_id.strip().startswith("-"):
+        return _with_sid({"attempted": False, "closed": False, "reason": "invalid_block_id"})
+    clean_bid = block_id.strip()
+
+    try:
+        abs_rex_bin = _resolve_bin("rex", rex_bin)
+    except ValueError as exc:
+        err = _truncate_error(_sanitize_error(str(exc), generation=generation, text=None))
+        return _with_sid({
+            "attempted": False,
+            "closed": False,
+            "blockId": clean_bid,
+            "reason": "rex_not_found",
+            "error": err,
+        })
+
+    cmd = [
+        abs_rex_bin,
+        "block",
+        "close",
+        *(("-s", clean_sid) if clean_sid is not None else ()),
+        "--",
+        clean_bid,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return _with_sid({
+            "attempted": True,
+            "closed": False,
+            "blockId": clean_bid,
+            "reason": "timeout",
+            "error": f"rex block close timed out after {timeout}s",
+        })
+    except OSError as exc:
+        err = _truncate_error(_sanitize_error(str(exc), generation=generation, text=None))
+        return _with_sid({
+            "attempted": True,
+            "closed": False,
+            "blockId": clean_bid,
+            "reason": "exec_error",
+            "error": err,
+        })
+
+    if proc.returncode == 0:
+        return {
+            "attempted": True,
+            "closed": True,
+            "blockId": clean_bid,
+            "reason": "closed",
+        }
+
+    raw_detail = proc.stderr or proc.stdout or b""
+    detail = raw_detail.decode("utf-8", errors="replace").strip()
+    sanitized = _sanitize_error(detail, generation=generation, text=None)
+    err = _truncate_error(sanitized) if sanitized else f"rex block close exited with code {proc.returncode}"
+    return _with_sid({
+        "attempted": True,
+        "closed": False,
+        "blockId": clean_bid,
+        "reason": "failed",
+        "exitCode": proc.returncode,
+        "error": err,
+    })
+
+
+def retire_and_close(
+    root: str,
+    emp_id: str,
+    *,
+    rex_bin: str | None = None,
+    timeout: float = _BLOCK_CLOSE_TIMEOUT,
+) -> dict[str, Any]:
+    """Retire an employee first, then close its recorded rex block outside the lock."""
+    res = employees.retire(root, emp_id)
+    croot = os.path.realpath(root)
+    try:
+        with wb.documents(croot) as (_, _, state):
+            tree = state.get("trees", {}).get(emp_id)
+    except Exception as exc:
+        err = _truncate_error(_sanitize_error(str(exc), generation=None, text=None))
+        res["blockClose"] = {
+            "attempted": False,
+            "closed": False,
+            "reason": "ledger_read_failed",
+            "error": err,
+        }
+        return res
+
+    block_id = tree.get("blockId") if isinstance(tree, dict) else None
+    session_id = tree.get("sessionId") if isinstance(tree, dict) else None
+    generation = tree.get("generation") if isinstance(tree, dict) else None
+    res["blockClose"] = close_block(
+        block_id,
+        session_id=session_id,
+        rex_bin=rex_bin,
+        timeout=timeout,
+        generation=generation if isinstance(generation, str) else None,
+    )
+    return res
+
+
+def close_retired_block(
+    root: str,
+    emp_id: str,
+    *,
+    rex_bin: str | None = None,
+    timeout: float = _BLOCK_CLOSE_TIMEOUT,
+) -> dict[str, Any]:
+    """Close the recorded rex block for an already-retired employee."""
+    require_secretary(root)
+    _require(_is_hex64(emp_id), "Expected a 64-hex employee id")
+    _require(
+        isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and math.isfinite(timeout)
+        and timeout > 0,
+        "Expected a positive finite timeout",
+    )
+    croot = os.path.realpath(root)
+    try:
+        with wb.documents(croot) as (_, _, state):
+            try:
+                wb.check_secretary_session(state)
+            except PermissionError as exc:
+                raise _Denied(exc) from None
+            tree = state.get("trees", {}).get(emp_id)
+            _require(isinstance(tree, dict), "Unknown employee")
+            _require(
+                not employees.registered(tree) and tree.get("status") == "retired",
+                "Employee must be retired before closing its block",
+            )
+            block_id = tree.get("blockId")
+            session_id = tree.get("sessionId")
+            generation = tree.get("generation")
+    except _Denied as exc:
+        raise exc.args[0] from None
+
+    block_close = close_block(
+        block_id,
+        session_id=session_id,
+        rex_bin=rex_bin,
+        timeout=timeout,
+        generation=generation if isinstance(generation, str) else None,
+    )
+    return {
+        "id": emp_id,
+        "blockClose": block_close,
     }

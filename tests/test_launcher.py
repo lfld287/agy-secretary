@@ -1,6 +1,7 @@
 """Tests for scripts/launcher.py."""
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -159,22 +160,28 @@ class TestLauncher(unittest.TestCase):
                 agy_bin=str(self.agy),
                 rex_bin=str(self.rex),
             )
-            self.assertEqual(m_mutate.call_count, 1)
+            self.assertEqual(m_mutate.call_count, 2)
+            self.assertIsNot(m_mutate.call_args_list[0].kwargs.get("publish"), False)
+            self.assertIs(m_mutate.call_args_list[1].kwargs.get("publish"), False)
             self.assertEqual(m_pub.call_count, 1)
         self.assertNotEqual(ledger.stat().st_ino, ino_before)
 
-        second = launcher.launch(
-            self.root,
-            str(wt),
-            text="replacement task",
-            replace=first["id"],
-            agy_bin=str(self.agy),
-            rex_bin=str(self.rex),
-        )
+        with mock.patch.object(launcher, "close_block", wraps=launcher.close_block) as m_close:
+            second = launcher.launch(
+                self.root,
+                str(wt),
+                text="replacement task",
+                replace=first["id"],
+                agy_bin=str(self.agy),
+                rex_bin=str(self.rex),
+            )
+            m_close.assert_not_called()
         self.assertNotEqual(second["id"], first["id"])
         state = wb.load(self.root)
         self.assertEqual(state["trees"][first["id"]]["status"], "retired")
+        self.assertEqual(state["trees"][first["id"]]["blockId"], "blk-123")
         self.assertEqual(state["trees"][second["id"]]["status"], "registered")
+        self.assertEqual(state["trees"][second["id"]]["blockId"], "blk-123")
 
     def test_stage0_preflight_zero_side_effects(self) -> None:
         target = self.desk / "worktrees" / "never-created" / "w1"
@@ -510,6 +517,251 @@ class TestLauncher(unittest.TestCase):
         self.assertIn("worktree preserved because retire failed", msg_ret)
         self.assertTrue(wt_keep.is_dir())
         self.assertTrue((wt_keep / "README.md").is_file())
+
+    def test_launch_persists_block_session_window_and_degrades_on_bind_failure(self) -> None:
+        rich_rex = self.bin_dir / "rich-rex"
+        rich_rex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "print(json.dumps({'block_ids': [' blk-rich-1 '], 'session_id': 'sess-rex', 'window_id': 'win-rex'}))\n",
+            encoding="utf-8",
+        )
+        rich_rex.chmod(0o700)
+
+        res = launcher.launch(
+            self.root,
+            "worktrees/rich/w1",
+            text="task-rich",
+            rex_session="sess-arg",
+            agy_bin=str(self.agy),
+            rex_bin=str(rich_rex),
+        )
+        self.assertEqual(set(res.keys()), {"id", "cwd", "blockId", "mail"})
+        self.assertEqual(res["blockId"], "blk-rich-1")
+        tree = wb.load(self.root)["trees"][res["id"]]
+        self.assertEqual(tree["blockId"], "blk-rich-1")
+        self.assertEqual(tree["sessionId"], "sess-rex")
+        self.assertEqual(tree["windowId"], "win-rex")
+
+        # Fallback to rex_session when rex output omits session_id.
+        res_fb = launcher.launch(
+            self.root,
+            "worktrees/rich/w2",
+            text="task-fb",
+            rex_session="sess-fallback",
+            agy_bin=str(self.agy),
+            rex_bin=str(self.rex),
+        )
+        tree_fb = wb.load(self.root)["trees"][res_fb["id"]]
+        self.assertEqual(tree_fb["blockId"], "blk-123")
+        self.assertEqual(tree_fb["sessionId"], "sess-fallback")
+        self.assertNotIn("windowId", tree_fb)
+
+        # bind_block failure does not retire the launched employee, keeps strict 4-key contract,
+        # and emits a sanitized warning to stderr.
+        def _boom(root, emp_id, generation, block_id, **kwargs):
+            raise OSError(f"boom {generation} SECRET_TASK_BODY")
+
+        stderr_buf = io.StringIO()
+        with mock.patch.object(employees, "bind_block", side_effect=_boom), mock.patch("sys.stderr", stderr_buf):
+            res_warn = launcher.launch(
+                self.root,
+                "worktrees/rich/w3",
+                text="SECRET_TASK_BODY",
+                agy_bin=str(self.agy),
+                rex_bin=str(self.rex),
+            )
+        self.assertEqual(set(res_warn.keys()), {"id", "cwd", "blockId", "mail"})
+        self.assertNotIn("warning", res_warn)
+        tree_warn = wb.load(self.root)["trees"][res_warn["id"]]
+        self.assertEqual(tree_warn["status"], "registered")
+        warn_text = stderr_buf.getvalue()
+        self.assertIn("failed to persist blockId", warn_text)
+        self.assertNotIn(tree_warn["generation"], warn_text)
+        self.assertNotIn("SECRET_TASK_BODY", warn_text)
+        self.assertIn("[redacted]", warn_text)
+
+    def test_close_block_all_reasons_and_redaction(self) -> None:
+        close_log = self.base / "close.log"
+        close_rex = self.bin_dir / "close-rex"
+        close_rex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time\n"
+            "log = os.environ.get('TEST_CLOSE_LOG')\n"
+            "if log:\n"
+            "    with open(log, 'w', encoding='utf-8') as fh:\n"
+            "        json.dump({'argv': sys.argv[1:]}, fh)\n"
+            "mode = os.environ.get('TEST_CLOSE_MODE', 'ok')\n"
+            "if mode == 'sleep':\n"
+            "    time.sleep(2.0)\n"
+            "if mode == 'fail':\n"
+            "    gen = os.environ.get('TEST_CLOSE_GEN', '')\n"
+            "    sys.stderr.write(f'err {gen} ' + ('x' * 700))\n"
+            "    sys.exit(7)\n"
+            "if mode == 'badbytes':\n"
+            "    sys.stderr.buffer.write(b'bad \\xff\\xfe bytes')\n"
+            "    sys.exit(9)\n",
+            encoding="utf-8",
+        )
+        close_rex.chmod(0o700)
+
+        with mock.patch.dict(os.environ, {"TEST_CLOSE_LOG": str(close_log)}):
+            # Closed with session_id.
+            ok_sid = launcher.close_block("blk-1", session_id="sess-1", rex_bin=str(close_rex))
+            self.assertEqual(
+                ok_sid,
+                {"attempted": True, "closed": True, "blockId": "blk-1", "reason": "closed"},
+            )
+            self.assertEqual(
+                json.loads(close_log.read_text(encoding="utf-8"))["argv"],
+                ["block", "close", "-s", "sess-1", "--", "blk-1"],
+            )
+
+            # Closed without session_id.
+            ok_nosid = launcher.close_block("blk-2", rex_bin=str(close_rex))
+            self.assertTrue(ok_nosid["closed"])
+            self.assertEqual(
+                json.loads(close_log.read_text(encoding="utf-8"))["argv"],
+                ["block", "close", "--", "blk-2"],
+            )
+
+            # missing_block_id & invalid_block_id.
+            for bad_missing in (None, "", "   "):
+                r = launcher.close_block(bad_missing, session_id="sess-m", rex_bin=str(close_rex))
+                self.assertEqual(r["reason"], "missing_block_id")
+                self.assertFalse(r["attempted"])
+                self.assertEqual(r["sessionId"], "sess-m")
+
+            for bad_invalid in ("-flag", "blk\0bad", 123):
+                r = launcher.close_block(bad_invalid, session_id="sess-i", rex_bin=str(close_rex))
+                self.assertEqual(r["reason"], "invalid_block_id")
+                self.assertFalse(r["attempted"])
+                self.assertEqual(r["sessionId"], "sess-i")
+
+            # rex_not_found.
+            r_nf = launcher.close_block("blk-nf", session_id="sess-nf", rex_bin=str(self.base / "no-such-rex"))
+            self.assertEqual(r_nf["reason"], "rex_not_found")
+            self.assertFalse(r_nf["attempted"])
+            self.assertEqual(r_nf["sessionId"], "sess-nf")
+
+            # timeout.
+            with mock.patch.dict(os.environ, {"TEST_CLOSE_MODE": "sleep"}):
+                r_to = launcher.close_block("blk-to", session_id="sess-to", rex_bin=str(close_rex), timeout=0.1)
+            self.assertEqual(r_to["reason"], "timeout")
+            self.assertTrue(r_to["attempted"])
+            self.assertEqual(r_to["sessionId"], "sess-to")
+
+            # exec_error.
+            with mock.patch("subprocess.run", side_effect=OSError("exec denied")):
+                r_ex = launcher.close_block("blk-ex", session_id="sess-ex", rex_bin=str(close_rex))
+            self.assertEqual(r_ex["reason"], "exec_error")
+            self.assertTrue(r_ex["attempted"])
+            self.assertEqual(r_ex["sessionId"], "sess-ex")
+
+            # failed with generation redaction and 512-char truncation.
+            secret_gen = "a1b2c3d4" * 4
+            with mock.patch.dict(os.environ, {"TEST_CLOSE_MODE": "fail", "TEST_CLOSE_GEN": secret_gen}):
+                r_fail = launcher.close_block(
+                    "blk-fail", session_id="sess-fail", rex_bin=str(close_rex), generation=secret_gen,
+                )
+            self.assertEqual(r_fail["reason"], "failed")
+            self.assertEqual(r_fail["exitCode"], 7)
+            self.assertEqual(r_fail["sessionId"], "sess-fail")
+            self.assertLessEqual(len(r_fail["error"]), 512)
+            self.assertNotIn(secret_gen, r_fail["error"])
+            self.assertIn("[redacted]", r_fail["error"])
+
+            # invalid non-UTF-8 bytes in stderr degrade without UnicodeDecodeError.
+            with mock.patch.dict(os.environ, {"TEST_CLOSE_MODE": "badbytes"}):
+                r_bad = launcher.close_block("blk-bad", session_id="sess-bad", rex_bin=str(close_rex))
+            self.assertEqual(r_bad["reason"], "failed")
+            self.assertEqual(r_bad["exitCode"], 9)
+            self.assertIn("bad", r_bad["error"])
+            self.assertIn("\ufffd", r_bad["error"])
+
+    def test_retire_and_close_and_close_retired_block(self) -> None:
+        close_log = self.base / "retire-close.log"
+        dual_rex = self.bin_dir / "dual-rex"
+        dual_rex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "if sys.argv[1:2] == ['run']:\n"
+            "    print(json.dumps({'block_ids': ['blk-live-1'], 'session_id': 'sess-live-1'}))\n"
+            "    sys.exit(0)\n"
+            "log = os.environ.get('TEST_DUAL_LOG')\n"
+            "if log:\n"
+            "    with open(log, 'w', encoding='utf-8') as fh:\n"
+            "        json.dump({'argv': sys.argv[1:]}, fh)\n"
+            "if os.environ.get('TEST_DUAL_FAIL') == '1':\n"
+            "    sys.stderr.write('close failed')\n"
+            "    sys.exit(5)\n",
+            encoding="utf-8",
+        )
+        dual_rex.chmod(0o700)
+
+        launched = launcher.launch(
+            self.root,
+            "worktrees/retclose/w1",
+            text="pending-task",
+            agy_bin=str(self.agy),
+            rex_bin=str(dual_rex),
+        )
+        emp_id = launched["id"]
+
+        # close_retired_block refuses a still-registered employee.
+        with self.assertRaisesRegex(ValueError, "retired"):
+            launcher.close_retired_block(self.root, emp_id, rex_bin=str(dual_rex))
+
+        # retire_and_close retires, returns pending mail, and closes block.
+        with mock.patch.dict(os.environ, {"TEST_DUAL_LOG": str(close_log)}):
+            ret = launcher.retire_and_close(self.root, emp_id, rex_bin=str(dual_rex))
+        self.assertTrue(ret["retired"])
+        self.assertEqual([m["id"] for m in ret["returned"]], [launched["mail"]["id"]])
+        self.assertEqual(
+            ret["blockClose"],
+            {"attempted": True, "closed": True, "blockId": "blk-live-1", "reason": "closed"},
+        )
+        self.assertEqual(
+            json.loads(close_log.read_text(encoding="utf-8"))["argv"],
+            ["block", "close", "-s", "sess-live-1", "--", "blk-live-1"],
+        )
+
+        # close_retired_block works on retired employee and degrades on failure.
+        with mock.patch.dict(os.environ, {"TEST_DUAL_FAIL": "1"}):
+            retry = launcher.close_retired_block(self.root, emp_id, rex_bin=str(dual_rex))
+        self.assertEqual(retry["id"], emp_id)
+        self.assertEqual(retry["blockClose"]["reason"], "failed")
+        self.assertEqual(retry["blockClose"]["sessionId"], "sess-live-1")
+
+        # close_retired_block rejects non-secretary env and wrong secretary session.
+        with mock.patch.dict(os.environ, {layout.ENV_ID: emp_id}):
+            with self.assertRaises(ValueError):
+                launcher.close_retired_block(self.root, emp_id, rex_bin=str(dual_rex))
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "wrong-sec"}):
+            with self.assertRaises(PermissionError):
+                launcher.close_retired_block(self.root, emp_id, rex_bin=str(dual_rex))
+
+        # retire_and_close preserves returned even if ledger read fails after retire.
+        launched2 = launcher.launch(
+            self.root,
+            "worktrees/retclose/w2",
+            text="pending-task-2",
+            agy_bin=str(self.agy),
+            rex_bin=str(dual_rex),
+        )
+        with mock.patch("workbench.documents", side_effect=OSError("disk glitch")):
+            ret2 = launcher.retire_and_close(self.root, launched2["id"], rex_bin=str(dual_rex))
+        self.assertTrue(ret2["retired"])
+        self.assertEqual([m["id"] for m in ret2["returned"]], [launched2["mail"]["id"]])
+        self.assertEqual(ret2["blockClose"]["reason"], "ledger_read_failed")
+
+        # Manual register without blockId -> missing_block_id.
+        wt3 = self.desk / "worktrees" / "retclose" / "w3"
+        wt3.mkdir(parents=True)
+        emp3 = employees.register(self.root, str(wt3))["id"]
+        ret3 = launcher.retire_and_close(self.root, emp3, rex_bin=str(dual_rex))
+        self.assertTrue(ret3["retired"])
+        self.assertEqual(ret3["blockClose"]["reason"], "missing_block_id")
 
 
 if __name__ == "__main__":

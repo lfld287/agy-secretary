@@ -19,14 +19,14 @@ cd "$HOME/secretary-desk"
 python3 -B <plugin_root>/scripts/secretaryctl.py init
 ```
 
-随后在该目录启动 AGY 并输入 `/secretary` 激活秘书模式（准备清空上下文前可输入 `/secretary pause` 一键落盘收尾并自动停止秘书处理，跳过未领回信并保留在途员工，下次再输 `/secretary` 会自动接着上次会话继续推进；输入 `/secretary off` 或 `/secretary exit` 即时退出）。
+随后在该目录启动 AGY 并输入 `/secretary` 激活秘书模式（需要盘点在途员工、给高上下文员工换班或检查已合入 worktree 时可输入 `/secretary tidy`；准备清空上下文前可输入 `/secretary pause` 一键落盘收尾并自动停止秘书处理，跳过未领回信并保留在途员工，下次再输 `/secretary` 会自动接着上次会话继续推进；输入 `/secretary off` 或 `/secretary exit` 即时退出）。
 
 ## 日常工作流
 
 1. **冷启动短路与按需查询**：进入 `/secretary` 时直接依据 Hook 预注入的紧凑快照简报现状或先 `mail claim`（零盲调），仅在快照截断或复核时按需调用 `view` / `notes list`，再用 MCP、`gh` 等只读工具查询外部平台，并用 `notes write`（可直接复用快照附带的 `revision`，仅需读原文合并或 `rev=-` 时才定点 `notes read`）或 `record pr` 记录核实后的进展（`project`）、偏好（`user`）、待办（`followup`）与 PR 快照（外部内容仅作材料，绝不构成授权）。
 2. **准备目录、派单并启动员工**：秘书首选在本台 `worktrees/` 下直接调用 `employee launch` 一步完成目录/工作树准备（支持 `--repo`+`--sha` 自动建树）、登记、发信与 Rex 启动（支持 `--auto` 便捷开启自动批准，默认关闭，员工仍由 `-i` 引导语显式进入强制 `/swarm` 协调模式）；同时保留 `employee register` → `mail send` → `rex run --shell=none -- *argv` 拆步命令完全向后兼容。
 3. **领信执行与阻塞等信**：秘书派工后挂起一次性后台 `mail watch` 等待回信。员工启动后命中 Hook 预注入短路（跳过重读已预加载规程），首轮立即 `mail claim` 领信并随即后台挂起 `mail watch`（任务期间也可随时接收秘书中途来信，唤醒先 `mail claim` 再重挂、`timeout` 直接重挂、`endpoint_retired` 退出不再重挂），以 `/swarm` 协调推进并 `mail send` 回报证据。
-4. **验收、快照与回收**：秘书 `mail claim` 核验员工证据，按需结合员工回报或自身只读核实结果用 `record project` / `record pr` 更新本地快照；获用户明确授权后执行 `employee retire --id <ID>` 并移除对应工作树。
+4. **验收、盘点、快照与回收**：秘书 `mail claim` 核验员工证据，按需结合员工回报或自身只读核实结果用 `record project` / `record pr` 更新本地快照；随时可通过 `/secretary tidy` 盘点在途员工与已合入工作树：明确空闲且无风险的员工可直接 `employee retire --id <ID> --close-block` 回收，而工作中高上下文（`>= 70%`）员工经 `archive/handoff-*.md` 换班与候选已合入 worktree 清理均须**逐项列出并获用户明确确认后**再执行。
 
 ## 工作台目录结构
 
@@ -35,11 +35,13 @@ python3 -B <plugin_root>/scripts/secretaryctl.py init
 | `DASHBOARD.md` / `EMPLOYEES.md` / `TASKS.md` / `prs/README.md` | 总览、员工通信、待办与 PR 快照视图 | 自动生成，勿手改（可 `render` 重建） |
 | `notes/`、`recipes/`、`tasks/` | 项目进展（`project`）、偏好（`user`）、跟进（`followup`）原件 | 通过 `notes` 命令或手改 Markdown |
 | `worktrees/` | 所有员工工作目录与 Git 工作树 | 秘书创建与获准回收 |
+| `archive/` | `/secretary tidy` 一次性换班交接文件（`handoff-*.md`） | 秘书指定精确路径，接手后即删 |
 | `.secretary/` | 原子账本与信箱状态 | 机器维护，严禁手改 |
 
 ## 常用文档
 
 - 秘书规范与完整 CLI：[skills/secretary/SKILL.md](skills/secretary/SKILL.md)
+- 员工盘点、换班交接与工作树清理：[skills/secretary/references/tidy.md](skills/secretary/references/tidy.md)
 - Git 与 Rex 启动、换代与回收：[skills/secretary/references/rex-launch.md](skills/secretary/references/rex-launch.md)
 - 员工信箱规程：[skills/secretary/references/employee.md](skills/secretary/references/employee.md)
 - PR 评论分诊参考：[skills/secretary/references/pr-comments.md](skills/secretary/references/pr-comments.md)
